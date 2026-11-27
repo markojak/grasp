@@ -220,12 +220,13 @@ where
         units
     };
 
+    let group_byte_cap = max_state_tokens.saturating_mul(3).clamp(10_500, 17_500);
     let mut groups: Vec<Vec<SourceUnit>> = Vec::new();
     let mut pending: Vec<SourceUnit> = Vec::new();
     for u in &units {
         if !pending.is_empty() {
             let span_bytes = u.source_byte_end.saturating_sub(pending[0].source_byte_start);
-            if pending.len() >= SOURCE_BATCH_LIMIT || span_bytes > 10_500 {
+            if pending.len() >= SOURCE_BATCH_LIMIT || span_bytes > group_byte_cap {
                 groups.push(std::mem::take(&mut pending));
             }
         }

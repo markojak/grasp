@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 34_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -29,10 +29,22 @@ fn line_matches_term(line_lower: &str, qt: &QueryTerm) -> bool {
     st.len() >= 5 && line_lower.contains(st)
 }
 
+fn looks_like_exported_entry(src: &str) -> bool {
+    src.contains("pub fn ")
+        || src.contains("pub async fn ")
+        || src.contains("pub(crate) fn ")
+        || src.contains("pub(crate) async fn ")
+        || src.contains("export function ")
+        || src.contains("export async function ")
+        || src.contains("export default ")
+}
+
 fn looks_like_boilerplate_block(src: &str) -> bool {
     let trimmed = src.trim();
     if trimmed.contains("fn default(")
         || trimmed.contains("fn as_str(")
+        || trimmed.contains("fn from(")
+        || trimmed.contains("fn new(")
         || trimmed.contains("cliclack::")
     {
         return true;
@@ -344,8 +356,13 @@ pub fn render_result_text(
                     } else {
                         1.0
                     };
+                    let export_bonus = if looks_like_exported_entry(src) {
+                        5.0
+                    } else {
+                        0.0
+                    };
                     let sym_bonus = if sym_name_hit { 4.0 } else { 0.0 };
-                    (lead_score * 38.0 + sym_bonus + q_hits) * bp_mult
+                    (lead_score * 38.0 + export_bonus + sym_bonus + q_hits) * bp_mult
                 })
                 .collect()
         })
@@ -449,8 +466,10 @@ pub fn render_result_text(
     let omitted_count = prepared.iter().filter(|(_, _, om)| *om).count();
     let mut lines: Vec<String> = Vec::new();
 
-    let any_excerpts = prepared.iter().any(|(_, ex, _)| !ex.is_empty());
-    let unit_noun = if result.status != RetrievalStatus::Complete && !any_excerpts {
+    let has_model_selected = prepared
+        .iter()
+        .any(|(file, _, _)| !file.selected.is_empty());
+    let unit_noun = if result.status != RetrievalStatus::Complete && !has_model_selected {
         if prepared.len() == 1 {
             "candidate lead"
         } else {
@@ -641,7 +660,14 @@ pub fn render_result_text(
         for (ex, rendered_src) in excerpts {
             let has_inline_omission = rendered_src.contains("lines omitted:");
             let is_partial = ex.partial || has_inline_omission;
-            let annotation = if is_partial {
+            let annotation = if has_inline_omission {
+                let shown_lines = rendered_src
+                    .lines()
+                    .filter(|l| !l.starts_with("... ("))
+                    .count();
+                let orig_lines = ex.end_line.saturating_sub(ex.start_line) + 1;
+                format!(" (elided; showing {shown_lines} of {orig_lines} lines)")
+            } else if is_partial {
                 match (ex.source_byte_start, ex.source_byte_end) {
                     (Some(s), Some(e)) => format!(" (partial excerpt; UTF-8 bytes [{s}, {e}))"),
                     _ => " (partial excerpt)".to_string(),

@@ -1916,10 +1916,23 @@ where
                         .filter(|qt| qt.term.chars().count() >= 3 && u_src.to_lowercase().contains(&qt.term))
                         .count();
                     let body_adj = (body_hits.min(4) as f64) * 0.015;
+                    let is_trivial_ctor = u.name.ends_with(".default")
+                        || u.name.ends_with(".from")
+                        || u.name.ends_with(".new")
+                        || u.name.ends_with(".parse");
+                    let is_exported = u_src.contains("pub fn ")
+                        || u_src.contains("pub async fn ")
+                        || u_src.contains("pub(crate) fn ")
+                        || u_src.contains("export function ")
+                        || u_src.contains("export async function ");
                     let kind_adj = if is_all_caps && bonus == 0.0 {
                         -0.25
+                    } else if is_trivial_ctor {
+                        -0.12
+                    } else if is_exported {
+                        0.24
                     } else if is_fn {
-                        0.16
+                        0.12
                     } else {
                         -0.08
                     };
