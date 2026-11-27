@@ -208,7 +208,7 @@ struct Cli {
     #[arg(long, default_value_t = 1_000, help_heading = "Advanced / Tuning")]
     max_requests: usize,
 
-    /// Cap verbatim source bytes (0 = unlimited)
+    /// Cap verbatim source bytes for text output (0 = unlimited)
     #[arg(long, default_value_t = DEFAULT_MAX_SOURCE_BYTES)]
     max_source_bytes: usize,
 

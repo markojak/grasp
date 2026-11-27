@@ -2581,7 +2581,7 @@ fn promote_intra_file_call_graph(
             }
         }
         hop_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-        let cap = if hop == 0 { 2 } else { 1 };
+        let cap = if hop == 0 { 3 } else { 1 };
         for (name, s, e, _) in hop_hits.into_iter().take(cap) {
             let lo = s.saturating_sub(1).min(file_lines.len());
             let hi = e.min(file_lines.len());
