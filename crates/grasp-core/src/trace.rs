@@ -147,8 +147,13 @@ impl ReplayStore {
                 && let Some(resp) = entry.response
             {
                 by_hash.insert(entry.request_hash, resp.clone());
+                let body_model = if entry.request.model.is_empty() {
+                    entry.model
+                } else {
+                    entry.request.model.clone()
+                };
                 if let Ok(body_key) = serde_json::to_string(&entry.request) {
-                    by_body.insert((entry.model, body_key), resp);
+                    by_body.insert((body_model, body_key), resp);
                 }
             }
         }
@@ -223,12 +228,12 @@ mod tests {
             let mode = fs::metadata(rec.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        // Body fallback must NOT cross-match a request for a different model.
+        // Body fallback must NOT cross-match a request for a different model,
+        // and MUST match an identical request body with the same request model.
         let mut other_req = req.clone();
         other_req.model = "other-model".into();
         assert!(store.lookup("wrong-hash", &other_req).is_none());
-        let mut same_model_req = req.clone();
-        same_model_req.model = "jev-latest".into();
+        assert!(store.lookup("wrong-hash", &req).is_some());
         assert!(store.lookup("abc123", &req).is_some());
         assert_eq!(rec.write_errors(), 0);
         let found = store.lookup("abc123", &req).unwrap();

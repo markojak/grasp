@@ -855,6 +855,26 @@ pub const PHASE_ASSESSING: u8 = 2;
 pub const PHASE_SELECTING: u8 = 3;
 pub const PHASE_FINALIZING: u8 = 4;
 
+/// Build the canonical cache namespace shared by live evaluation and offline trace replay.
+pub fn cache_namespace_for_profile(
+    profile: &ProfileConfig,
+    policy_version: String,
+) -> CacheNamespace {
+    CacheNamespace {
+        protocol: profile.protocol.as_str().to_string(),
+        scoring_mode: profile.scoring_mode.as_str().to_string(),
+        endpoint: profile.decision_url(),
+        model: profile.model.clone(),
+        policy_version,
+        prompt_version: format!(
+            "{PROMPT_VERSION}-{:?}-{}",
+            profile.prompt_mode,
+            prompt_fingerprint(profile.prompt_mode)
+        ),
+        parser_version: PARSER_VERSION.to_string(),
+    }
+}
+
 impl Evaluator {
     pub fn new(
         profile_name: String,
@@ -864,19 +884,7 @@ impl Evaluator {
         cache: Option<Arc<EvaluationCache>>,
         trace: Option<Arc<TraceRecorder>>,
     ) -> Self {
-        let namespace = CacheNamespace {
-            protocol: profile.protocol.as_str().to_string(),
-            scoring_mode: profile.scoring_mode.as_str().to_string(),
-            endpoint: profile.decision_url(),
-            model: profile.model.clone(),
-            policy_version,
-            prompt_version: format!(
-                "{PROMPT_VERSION}-{:?}-{}",
-                profile.prompt_mode,
-                prompt_fingerprint(profile.prompt_mode)
-            ),
-            parser_version: PARSER_VERSION.to_string(),
-        };
+        let namespace = cache_namespace_for_profile(&profile, policy_version);
         Self {
             profile_name,
             profile,

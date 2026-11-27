@@ -2090,9 +2090,7 @@ where
         fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
     }
 
-    // Collect top exported/domain symbols across all returned files for cross-file call-graph
-    // linkage (connects e.g. `secrets.rs::contains_likely_secret` -> `fs.rs::read_snapshot_inner`,
-    // `context-budget.ts::budgetConversation` -> `chat.ts:814`, `config.rs::resolve_profile` -> `main.rs`).
+    // Collect top exported symbols across returned files for cross-file call-graph linkage.
     let cross_file_syms: Vec<(String, String)> = final_files
         .iter()
         .flat_map(|f| {
@@ -2558,10 +2556,9 @@ fn promote_intra_file_call_graph(
     }
 
     // Pass A2: promote (or boost lead priority of) up to 3 compact (<= 24-line) domain schema
-    // types (`pub struct`, `export interface`, `export type`) AND any contiguous referenced
-    // top-level `const` block (e.g. `CACHE_SCHEMA`, `MAX_ENTRY_BYTES`) referenced in kept excerpts.
+    // types and any contiguous referenced top-level constant block referenced in kept excerpts.
     let mut schema_hits: Vec<(String, usize, usize, usize, bool)> = Vec::new();
-    let mut ref_const_lines: Vec<usize> = Vec::new();
+    let mut ref_consts: Vec<(usize, usize, String)> = Vec::new();
     for (name, &(s, e)) in &decls {
         if promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s)) {
             continue;
@@ -2583,9 +2580,7 @@ fn promote_intra_file_call_graph(
         }
         if span_lines <= 3 && (body.contains("const ") || body.contains("pub const ")) {
             if !overlaps_existing(&fe.excerpts, s, e) {
-                for lno in s..=e {
-                    ref_const_lines.push(lno);
-                }
+                ref_consts.push((s, e, name.clone()));
             }
             continue;
         }
@@ -2601,18 +2596,16 @@ fn promote_intra_file_call_graph(
         let already_ex = overlaps_existing(&fe.excerpts, s, e);
         schema_hits.push((name.clone(), s, e, refs, already_ex));
     }
-    if !ref_const_lines.is_empty() {
-        ref_const_lines.sort_unstable();
-        ref_const_lines.dedup();
-        let cs = ref_const_lines[0];
-        let mut ce = cs;
-        for &lno in &ref_const_lines[1..] {
-            if lno <= ce + 3 && lno.saturating_sub(cs) < 12 {
-                ce = lno;
+    if !ref_consts.is_empty() {
+        ref_consts.sort_by_key(|(s, e, _)| (*s, *e));
+        let (cs, mut ce, first_name) = ref_consts[0].clone();
+        for &(s, e, _) in &ref_consts[1..] {
+            if s <= ce + 3 && e.saturating_sub(cs) < 12 {
+                ce = ce.max(e);
             }
         }
         if !overlaps_existing(&fe.excerpts, cs, ce) {
-            promoted.push(("constants".to_string(), cs, ce, 0.91));
+            promoted.push((first_name, cs, ce, 0.91));
         }
     }
     schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
@@ -2635,8 +2628,8 @@ fn promote_intra_file_call_graph(
         }
     }
 
-    // Pass A3: promote a substantive constructor (`Evaluator::new`, etc., > 12 lines) when its
-    // body constructs one of the kept/referenced domain schema types (e.g. `CacheNamespace`).
+    // Pass A3: promote a substantive constructor (> 13 lines) when its body constructs a
+    // referenced peer schema type or directly matches multiple query terms.
     for (name, &(s, e)) in &decls {
         if !name.ends_with(".new")
             || overlaps_existing(&fe.excerpts, s, e)
@@ -2768,9 +2761,8 @@ fn promote_intra_file_call_graph(
                 }
                 let mut we = (ws + win_len - 1).min(e);
                 let max_we = (ws + 95).min(e);
-                // Advance past the current statement AND absorb any immediately following
-                // connected peer-symbol call within 18 lines (e.g. `TraceRecorder::open` +
-                // `Evaluator::new` right after `ReplayBackend::new`).
+                // Advance past the current statement and absorb any immediately following
+                // connected peer-symbol call within a 14-line lookahead (capped at 95 lines).
                 let finish_stmt = |mut end_l: usize| -> usize {
                     let cap = (end_l + 24).min(max_we);
                     while end_l < cap {
@@ -2880,9 +2872,8 @@ fn promote_intra_file_call_graph(
         if let Some((q_matches, name, s, e)) = best_test
             && !fe.leads.iter().any(|l| l.name == name)
         {
-            // When a compact (<= 45-line) unit test's name directly matches >= 3 query terms
-            // (e.g. `roundtrips_and_clears_answers_without_storing_source`), surface it as a
-            // direct evidence excerpt in addition to a declaration location lead.
+            // When a compact (<= 45-line) unit test's name directly matches >= 3 query terms,
+            // surface it as a direct evidence excerpt in addition to a declaration location lead.
             if q_matches >= 3 && e.saturating_sub(s) <= 45 && !overlaps_existing(&fe.excerpts, s, e)
             {
                 promoted.push((name, s, e, 0.90));

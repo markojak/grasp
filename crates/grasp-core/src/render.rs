@@ -521,17 +521,20 @@ pub fn render_result_text(
                 omitted = true;
             }
         }
-        // Keep file-list "(partially omitted)" strictly consistent with trailing declaration
-        // locations: if any non-test lead isn't covered by shown excerpts, mark partially omitted.
+        // Keep file-list "(partially omitted)" strictly consistent with partial/elided
+        // blocks and trailing declaration locations.
         if !kept.is_empty()
             && !omitted
-            && file.leads.iter().any(|l| {
-                !l.name.starts_with("tests.")
-                    && !l.name.starts_with("tests::")
-                    && !kept
-                        .iter()
-                        .any(|(ex, _)| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
-            })
+            && (kept
+                .iter()
+                .any(|(ex, src)| ex.partial || src.contains("lines omitted:"))
+                || file.leads.iter().any(|l| {
+                    !l.name.starts_with("tests.")
+                        && !l.name.starts_with("tests::")
+                        && !kept
+                            .iter()
+                            .any(|(ex, _)| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                }))
         {
             omitted = true;
         }

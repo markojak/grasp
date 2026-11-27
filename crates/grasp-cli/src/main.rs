@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use grasp_core::cache::{CacheOptions, EvaluationCache};
 use grasp_core::client::{
-    build_http_backend, DecisionBackend, Evaluator, ReplayBackend, PARSER_VERSION, PROMPT_VERSION,
+    build_http_backend, cache_namespace_for_profile, DecisionBackend, Evaluator, ReplayBackend,
 };
 use grasp_core::config::{
     cache_dir, config_file_path, load_app_config, resolve_profile, save_app_config, ProfileConfig,
@@ -601,19 +601,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
     // Load ReplayStore BEFORE opening TraceRecorder so replay data is always read first.
     let backend: Arc<dyn DecisionBackend> = if let Some(replay_dir) = cli.replay {
         let store = ReplayStore::load(&replay_dir)?;
-        let ns = grasp_core::cache::CacheNamespace {
-            protocol: profile.protocol.as_str().to_string(),
-            scoring_mode: profile.scoring_mode.as_str().to_string(),
-            endpoint: profile.decision_url(),
-            model: profile.model.clone(),
-            policy_version: policy_version.clone(),
-            prompt_version: format!(
-                "{PROMPT_VERSION}-{:?}-{}",
-                profile.prompt_mode,
-                grasp_core::prompts::prompt_fingerprint(profile.prompt_mode)
-            ),
-            parser_version: PARSER_VERSION.to_string(),
-        };
+        let ns = cache_namespace_for_profile(&profile, policy_version.clone());
         Arc::new(ReplayBackend::new(store, ns))
     } else {
         build_http_backend(profile.clone(), cli.max_requests.max(1), cancelled.clone())?
