@@ -1783,11 +1783,17 @@ where
                         && qt.term.starts_with(stem_prefix)))
         })
     };
+    // Prune weak tail files with zero excerpts OR Stage-2-rejected low priority (< 0.20) when
+    // strong evidence already exists, never pruning files whose filename stem directly matches
+    // a query term, and cap total returned files to keep parent-agent context focused.
     let tail_keep_threshold = (thresholds.source_display + 0.02).min(0.95);
     let strong_excerpt_files = final_files.iter().filter(|f| !f.excerpts.is_empty()).count();
     if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 4 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
+            if f.priority.is_some_and(|p| p < 0.20) && f.excerpts.is_empty() && !stem_matches_query(&f.path) {
+                continue;
+            }
             if idx < 6
                 || !f.excerpts.is_empty()
                 || f.score >= tail_keep_threshold

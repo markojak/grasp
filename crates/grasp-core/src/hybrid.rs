@@ -293,18 +293,23 @@ pub fn build_hybrid_plan(
     let rerank_n = scored.len().min(120);
     let mut top_slice: Vec<(f64, String)> = scored.drain(..rerank_n).collect();
     if asks_deploy_ci {
+        // Carry matching `.github/workflows/*` files separately from `wrangler.*` so dozens of
+        // wrangler configs never crowd out the actual CI/deploy workflows past index 120.
         let mut extra_wf = 0usize;
+        let mut extra_wrangler = 0usize;
         for (sc, path) in scored {
-            if sc <= 0.0 || extra_wf >= 8 {
+            if sc <= 0.0 || (extra_wf >= 12 && extra_wrangler >= 4) {
                 break;
             }
             let p_low = path.to_ascii_lowercase();
-            if p_low.starts_with(".github/workflows/")
-                || p_low.ends_with("/wrangler.jsonc")
-                || p_low.ends_with("/wrangler.toml")
-            {
+            if p_low.starts_with(".github/workflows/") && extra_wf < 12 {
                 top_slice.push((sc, path));
                 extra_wf += 1;
+            } else if (p_low.ends_with("/wrangler.jsonc") || p_low.ends_with("/wrangler.toml"))
+                && extra_wrangler < 4
+            {
+                top_slice.push((sc, path));
+                extra_wrangler += 1;
             }
         }
     }
@@ -352,16 +357,17 @@ pub fn build_hybrid_plan(
     let max_non_code_seeds = (max_file_seeds / 6).max(3);
 
     if asks_deploy_ci {
-        // Rank CI/deploy workflow files by distinct query-term coverage so multi-facet
-        // workflows (e.g. build + publish + staging + branch) beat single-word repetitions.
-        let mut deploy_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
+        // Reserve up to 3 `.github/workflows/*` slots + 1 `wrangler.*` slot ranked by distinct
+        // query-term coverage so multi-facet deploy workflows beat single-word repetitions.
+        let mut wf_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
+        let mut wrangler_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
         let mut rest = Vec::with_capacity(reranked.len());
         for seed in reranked {
             let p_low = seed.snapshot.path.to_ascii_lowercase();
-            let is_deploy_cfg = p_low.starts_with(".github/workflows/")
-                || p_low.ends_with("/wrangler.jsonc")
-                || p_low.ends_with("/wrangler.toml");
-            if is_deploy_cfg {
+            let is_wf = p_low.starts_with(".github/workflows/");
+            let is_wrangler =
+                p_low.ends_with("/wrangler.jsonc") || p_low.ends_with("/wrangler.toml");
+            if is_wf || is_wrangler {
                 let body_low = seed.snapshot.source.to_ascii_lowercase();
                 let distinct = terms
                     .iter()
@@ -370,18 +376,35 @@ pub fn build_hybrid_plan(
                             && (p_low.contains(&qt.term) || body_low.contains(&qt.term))
                     })
                     .count();
-                deploy_cands.push((distinct, seed.score, seed));
+                if is_wf {
+                    wf_cands.push((distinct, seed.score, seed));
+                } else {
+                    wrangler_cands.push((distinct, seed.score, seed));
+                }
             } else {
                 rest.push(seed);
             }
         }
-        deploy_cands.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| a.2.snapshot.path.cmp(&b.2.snapshot.path))
-        });
-        for (idx, (_, _, seed)) in deploy_cands.into_iter().enumerate() {
-            if idx < 4 && file_seeds.len() < max_file_seeds {
+        let sort_deploy = |v: &mut Vec<(usize, f64, HybridSeed)>| {
+            v.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| a.2.snapshot.path.cmp(&b.2.snapshot.path))
+            });
+        };
+        sort_deploy(&mut wf_cands);
+        sort_deploy(&mut wrangler_cands);
+        for (idx, (_, _, seed)) in wf_cands.into_iter().enumerate() {
+            if idx < 3 && file_seeds.len() < max_file_seeds {
+                *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
+                covered_packages.insert(package_prefix(&seed.snapshot.path));
+                file_seeds.push(seed);
+            } else {
+                rest.push(seed);
+            }
+        }
+        for (idx, (_, _, seed)) in wrangler_cands.into_iter().enumerate() {
+            if idx < 1 && file_seeds.len() < max_file_seeds {
                 *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
                 covered_packages.insert(package_prefix(&seed.snapshot.path));
                 file_seeds.push(seed);
