@@ -656,7 +656,7 @@ pub fn render_result_text(
             }
             if ex.partial && !has_inline_omission {
                 lines.push(format!(
-                    "... (partial chunk; read {} around lines {}-{} for surrounding context)",
+                    "... (partial excerpt; read {} around lines {}-{} for full context)",
                     quote(&file.path),
                     ex.start_line,
                     ex.end_line

@@ -279,8 +279,35 @@ pub fn build_hybrid_plan(
     });
 
     // Pass 2 (parallel Tree-sitter symbol bonus on top 120 lexical candidates; re-reads only top 120).
+    // When the query asks about deployment/CI/staging/workflows, also carry up to 8 matching
+    // workflow/wrangler files from beyond index 120 so YAML length never drops CI pipelines.
+    let q_low_seeds = query.to_ascii_lowercase();
+    let asks_deploy_ci = q_low_seeds.contains("deploy")
+        || q_low_seeds.contains("staging")
+        || q_low_seeds.contains("workflow")
+        || q_low_seeds.contains("publish")
+        || q_low_seeds.contains("branch")
+        || q_low_seeds.contains("pipeline")
+        || q_low_seeds.contains("wrangler");
+
     let rerank_n = scored.len().min(120);
-    let top_slice: Vec<(f64, String)> = scored.drain(..rerank_n).collect();
+    let mut top_slice: Vec<(f64, String)> = scored.drain(..rerank_n).collect();
+    if asks_deploy_ci {
+        let mut extra_wf = 0usize;
+        for (sc, path) in scored {
+            if sc <= 0.0 || extra_wf >= 8 {
+                break;
+            }
+            let p_low = path.to_ascii_lowercase();
+            if p_low.starts_with(".github/workflows/")
+                || p_low.ends_with("/wrangler.jsonc")
+                || p_low.ends_with("/wrangler.toml")
+            {
+                top_slice.push((sc, path));
+                extra_wf += 1;
+            }
+        }
+    }
     let mut reranked: Vec<HybridSeed> = top_slice
         .into_par_iter()
         .filter_map(|(base_score, path)| {
@@ -315,17 +342,8 @@ pub fn build_hybrid_plan(
             .then_with(|| a.snapshot.path.cmp(&b.snapshot.path))
     });
 
-    // Apply per-directory diversity, reserve up to 3 slots for CI/deploy workflows when the
+    // Apply per-directory diversity, reserve up to 4 slots for CI/deploy workflows when the
     // query asks about deployment/staging/CI, and reserve >= 85% of seed slots for code/config.
-    let q_low_seeds = query.to_ascii_lowercase();
-    let asks_deploy_ci = q_low_seeds.contains("deploy")
-        || q_low_seeds.contains("staging")
-        || q_low_seeds.contains("workflow")
-        || q_low_seeds.contains("publish")
-        || q_low_seeds.contains("branch")
-        || q_low_seeds.contains("pipeline")
-        || q_low_seeds.contains("wrangler");
-
     let mut file_seeds: Vec<HybridSeed> = Vec::with_capacity(max_file_seeds);
     let mut overflow: Vec<HybridSeed> = Vec::new();
     let mut per_dir: HashMap<String, usize> = HashMap::new();

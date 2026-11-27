@@ -347,6 +347,7 @@ where
     // Stage 1: Discovery (Hybrid BM25+Symbol+Import vs Hierarchical BFS)
     // -------------------------------------------------------------------------
     evaluator.set_phase(PHASE_DISCOVERING);
+    let mut bm25_fallback_seeds: Vec<(String, String)> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -357,6 +358,18 @@ where
             );
             let mut lexical_scores: HashMap<String, f64> = HashMap::new();
             let mut scored_file_paths: HashSet<String> = HashSet::new();
+
+            let asks_tests_seed = query_mentions_tests(&options.query);
+            for seed in &plan.file_seeds {
+                let p_low = seed.snapshot.path.to_ascii_lowercase();
+                let is_t = p_low.contains(".test.")
+                    || p_low.contains(".spec.")
+                    || p_low.contains("/__tests__/");
+                if (asks_tests_seed || !is_t) && bm25_fallback_seeds.len() < 5 {
+                    bm25_fallback_seeds
+                        .push((seed.snapshot.path.clone(), seed.snapshot.content_hash.clone()));
+                }
+            }
 
             // 1a. Build previews in parallel for all lexical+symbol seed files.
             let seed_pairs: Vec<(Snapshot, f64, FilePreview)> = plan
@@ -1760,21 +1773,53 @@ where
 
     // Populate zero-cost Tree-sitter symbol leads for non-deep-selected files (so `locations only`
     // files always provide real symbols when declarations exist) and collapse repeated split-chunk
-    // leads sharing the same symbol name (e.g. giant functions split into many chunks).
+    // leads sharing the same symbol name BEFORE truncating so giant functions keep their true span.
+    if final_files.is_empty()
+        && !bm25_fallback_seeds.is_empty()
+        && (issues.contains_key("request-limit") || cancelled.load(Ordering::Relaxed))
+    {
+        for (idx, (path, content_hash)) in bm25_fallback_seeds.into_iter().enumerate() {
+            let synth_score = round4((0.55 - idx as f64 * 0.03).max(0.35));
+            final_files.push(FileEvidence {
+                path,
+                content_hash,
+                score: synth_score,
+                priority: None,
+                roles: Vec::new(),
+                selected: Vec::new(),
+                excerpts: Vec::new(),
+                all_excerpts: Vec::new(),
+                selected_presentation_excerpts: Vec::new(),
+                source_decisions: Vec::new(),
+                leads: Vec::new(),
+                source_omitted: false,
+            });
+        }
+    }
+
     let query_terms = extract_weighted_terms(&options.query);
     for fe in &mut final_files {
+        let lower_path = fe.path.to_ascii_lowercase();
+        let is_test_path = lower_path.contains(".test.")
+            || lower_path.contains(".spec.")
+            || lower_path.contains("/__tests__/")
+            || lower_path.ends_with("_test.go")
+            || lower_path.contains("/tests/");
+        if !is_test_path
+            && !fe.roles.is_empty()
+            && fe.roles.iter().all(|r| r == "test")
+            && classify_file(&fe.path, None) == FileType::Code
+        {
+            fe.roles = vec!["implementation".to_string()];
+        }
         if fe.roles.is_empty() {
-            let lower = fe.path.to_ascii_lowercase();
-            let fallback_role = if lower.contains(".test.")
-                || lower.contains(".spec.")
-                || lower.contains("/__tests__/")
-            {
+            let fallback_role = if is_test_path {
                 "test"
             } else {
                 match classify_file(&fe.path, None) {
                     FileType::Config => "config",
                     FileType::Docs => "docs",
-                    FileType::Code => "source",
+                    FileType::Code => "implementation",
                     _ => "data",
                 }
             };
@@ -1785,7 +1830,7 @@ where
             && let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path)
         {
             let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
-            let mut local_leads: Vec<crate::types::ReadingLead> = insp
+            let local_leads: Vec<crate::types::ReadingLead> = insp
                 .units
                 .into_iter()
                 .filter(|u| {
@@ -1815,8 +1860,6 @@ where
                         })
                         .map(|qt| qt.weight * 0.14)
                         .sum();
-                    // Deprioritize ALL_CAPS constants and pure type/enum definitions so executable
-                    // functions/methods surface first on timeout and locations-only files.
                     let is_all_caps = u.name.chars().any(|c| c.is_ascii_alphabetic())
                         && u.name
                             .chars()
@@ -1848,17 +1891,19 @@ where
                     }
                 })
                 .collect();
-            local_leads.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.start_line.cmp(&b.start_line))
-            });
-            local_leads.truncate(12);
-            fe.leads = local_leads;
+            // Collapse split chunks FIRST so giant functions keep their true full span before truncating.
+            let mut merged = collapse_and_rank_leads(local_leads);
+            merged.truncate(12);
+            fe.leads = merged;
         }
         fe.leads.retain(|l| l.name != "imports" && !l.name.ends_with(".imports"));
         fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
+        // Zero-cost intra-file call-graph closure: when a file already has selected excerpts,
+        // promote directly-called same-file helper functions AND same-file orchestrator functions
+        // that call >= 2 already-selected symbols so end-to-end call chains stay intact.
+        if !fe.excerpts.is_empty() && !fe.source_omitted {
+            promote_intra_file_call_graph(&repo, fe, asks_tests_final);
+        }
         fe.score = round4(fe.score);
         fe.priority = fe.priority.map(round4);
         for l in &mut fe.leads {
@@ -2015,6 +2060,181 @@ where
             server_ms: metrics.server_ms,
         },
     })
+}
+
+/// Zero-cost intra-file call-graph closure: promotes directly-called helper functions
+/// (1- and 2-hop callees) and same-file orchestrators calling >= 2 already-selected
+/// functions so end-to-end call chains inside a file never miss connecting glue.
+fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, asks_tests: bool) {
+    let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path) else {
+        return;
+    };
+    let file_lines: Vec<&str> = snap.source.split('\n').collect();
+    if file_lines.is_empty() {
+        return;
+    }
+    let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+    // Merge split chunks per symbol name to get each declaration's true full span.
+    let mut decls: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for u in insp.units {
+        if u.class_context
+            || u.name == "source"
+            || u.name == "imports"
+            || u.name.ends_with(".imports")
+        {
+            continue;
+        }
+        if !asks_tests
+            && (u.name == "tests"
+                || u.name.starts_with("tests.")
+                || u.name.starts_with("tests::"))
+        {
+            continue;
+        }
+        let e = decls
+            .entry(u.name)
+            .or_insert((u.range.start_line, u.range.end_line));
+        e.0 = e.0.min(u.range.start_line);
+        e.1 = e.1.max(u.range.end_line);
+    }
+
+    let is_covered = |excerpts: &[crate::types::Excerpt], s: usize, e: usize| -> bool {
+        excerpts
+            .iter()
+            .any(|ex| ex.start_line <= s && ex.end_line >= e)
+    };
+    let is_executable = |s: usize, e: usize| -> bool {
+        let lo = s.saturating_sub(1).min(file_lines.len());
+        let hi = e.min(file_lines.len());
+        let body = file_lines[lo..hi].join("\n");
+        body.contains("fn ")
+            || body.contains("function ")
+            || body.contains("async ")
+            || body.contains("def ")
+            || body.contains("func ")
+            || body.contains("=>")
+    };
+    let short_name = |name: &str| -> String {
+        name.rsplit(['.', ':'])
+            .next()
+            .unwrap_or(name)
+            .to_string()
+    };
+
+    let mut promoted: Vec<(String, usize, usize, f64)> = Vec::new();
+    let mut active_text: String = fe
+        .excerpts
+        .iter()
+        .map(|ex| ex.source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Pass A (up to 2 hops): promote directly-called helper functions inside kept excerpts.
+    for hop in 0..2 {
+        let mut hop_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+        for (name, &(s, e)) in &decls {
+            if is_covered(&fe.excerpts, s, e) || promoted.iter().any(|p| p.0 == *name) {
+                continue;
+            }
+            if e.saturating_sub(s) > 120 || !is_executable(s, e) {
+                continue;
+            }
+            let sn = short_name(name);
+            if sn.len() < 4 || matches!(sn.as_str(), "new" | "default" | "from" | "clone" | "parse") {
+                continue;
+            }
+            let call_pat = format!("{sn}(");
+            let count = active_text.matches(&call_pat).count();
+            if count > 0 {
+                hop_hits.push((name.clone(), s, e, count));
+            }
+        }
+        hop_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+        let cap = if hop == 0 { 3 } else { 1 };
+        for (name, s, e, _) in hop_hits.into_iter().take(cap) {
+            let lo = s.saturating_sub(1).min(file_lines.len());
+            let hi = e.min(file_lines.len());
+            active_text.push('\n');
+            active_text.push_str(&file_lines[lo..hi].join("\n"));
+            promoted.push((name, s, e, 0.93));
+        }
+    }
+
+    // Pass B: promote a same-file orchestrator function that calls >= 2 already-selected symbols.
+    let selected_short_names: Vec<String> = fe
+        .leads
+        .iter()
+        .filter(|l| {
+            fe.excerpts
+                .iter()
+                .any(|ex| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+        })
+        .map(|l| short_name(&l.name))
+        .filter(|sn| sn.len() >= 5)
+        .collect();
+    if selected_short_names.len() >= 2 {
+        let mut best_caller: Option<(String, usize, usize, usize)> = None;
+        for (name, &(s, e)) in &decls {
+            if is_covered(&fe.excerpts, s, e)
+                || promoted.iter().any(|p| p.0 == *name)
+                || e.saturating_sub(s) > 200
+                || !is_executable(s, e)
+            {
+                continue;
+            }
+            let lo = s.saturating_sub(1).min(file_lines.len());
+            let hi = e.min(file_lines.len());
+            let body = file_lines[lo..hi].join("\n");
+            let calls = selected_short_names
+                .iter()
+                .filter(|sn| body.contains(&format!("{sn}(")))
+                .count();
+            if calls >= 2
+                && best_caller
+                    .as_ref()
+                    .is_none_or(|b| calls > b.3)
+            {
+                best_caller = Some((name.clone(), s, e, calls));
+            }
+        }
+        if let Some((name, s, e, _)) = best_caller {
+            promoted.push((name, s, e, 0.94));
+        }
+    }
+
+    if promoted.is_empty() {
+        return;
+    }
+    for (name, s, e, sc) in promoted {
+        let lo = s.saturating_sub(1).min(file_lines.len());
+        let hi = e.min(file_lines.len());
+        let snippet = file_lines[lo..hi].join("\n");
+        if snippet.trim().is_empty() {
+            continue;
+        }
+        fe.excerpts.push(crate::types::Excerpt {
+            start_line: s,
+            end_line: e,
+            source: snippet,
+            source_byte_start: None,
+            source_byte_end: None,
+            partial: false,
+        });
+        if !fe.leads.iter().any(|l| l.name == name) {
+            fe.leads.push(crate::types::ReadingLead {
+                name,
+                start_line: s,
+                end_line: e,
+                source_byte_start: None,
+                source_byte_end: None,
+                score: sc,
+            });
+        } else if let Some(existing) = fe.leads.iter_mut().find(|l| l.name == name) {
+            existing.score = existing.score.max(sc);
+        }
+    }
+    fe.excerpts.sort_by_key(|ex| (ex.start_line, ex.end_line));
+    fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
 }
 
 fn round4(v: f64) -> f64 {

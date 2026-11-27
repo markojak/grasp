@@ -714,7 +714,11 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         });
         result.hint = Some("Search reached --timeout; increase --timeout for fuller coverage.".into());
     }
-    if heartbeat_emitted.load(Ordering::Relaxed) {
+    let should_emit_summary = heartbeat_emitted.load(Ordering::Relaxed)
+        || (!is_tty
+            && !matches!(progress_mode, ProgressArg::Off)
+            && matches!(cli.format, OutputFormat::Text));
+    if should_emit_summary {
         let secs = result.counts.wall_ms as f64 / 1000.0;
         let incomplete_reason = if was_timed_out {
             Some("timeout")
