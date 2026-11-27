@@ -1,8 +1,29 @@
 # grasp
 
+<p align="center"><img src="assets/hero.gif" alt="grasp answering &quot;How are candidate files discovered and ranked before the model scores them?&quot; on its own repository with ranked files, a verbatim excerpt and declaration leads" width="100%"></p>
+
 Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **semantic code retrieval** powered by any **System 1** or **OpenAI-compatible** decision model.
 
 `grasp` combines a sub-second local Rust pass (parallel BM25, native Tree-sitter declaration parsing across TypeScript/TSX/JavaScript/Rust/Python/Go/Astro, and bidirectional import expansion) with calibrated decision-model scoring to return ranked relevant files, verbatim source excerpts, and symbol reading leads in a single compact packet for coding agents or developers.
+
+## How It Works
+
+<p align="center"><img src="assets/how-it-works.gif" alt="Isometric animation: a 6,593-file repository, a local Rust pass that picks about 50 candidates, a decision model that scores them, and six ranked files with excerpts handed to the coding agent" width="100%"></p>
+
+1. **Local Rust pass** (under a second, no model calls): walk the repository, drop ignored and secret-bearing files, rank with BM25 and Tree-sitter declarations, and expand along imports.
+2. **A small decision model judges** the candidates in batches, returning calibrated yes/no and rubric probabilities rather than generated prose.
+3. **One packet for your agent:** ranked files, verbatim excerpts and `name@start-end` leads. Your coding agent reasons, edits and tests; `grasp` says when its list is not exhaustive.
+
+## Results
+
+<table>
+<tr>
+<td><img src="assets/claims/cost.gif" alt="Same 9/9 pass rate; total cost 34% lower than Explore subagents with Claude Sonnet 5.5 and 22% lower with GPT-5.6-Sol"></td>
+<td><img src="assets/claims/lift.gif" alt="Claude Haiku 4.5 went from 4/9 to 5/9 tasks and GPT-5.6-Luna from 8/9 to 9/9 with grasp"></td>
+</tr>
+</table>
+
+Measured on one private 6,593-file TypeScript monorepo with a 12B decision model; small task sets, one run per arm. [BENCHMARKS.md](BENCHMARKS.md) has the method, every number and the limitations, including where `grasp` did not help.
 
 ## Supported Decision Backends
 

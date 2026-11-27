@@ -19,3 +19,6 @@ traces/
 
 # OS metadata
 .DS_Store
+
+# Asset sources, renders in progress and real-run traces (published files live in assets/)
+data/
