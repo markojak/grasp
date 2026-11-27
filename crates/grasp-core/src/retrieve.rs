@@ -775,7 +775,8 @@ where
                         if !asks_tests_orch
                             && (low_p.contains(".test.")
                                 || low_p.contains(".spec.")
-                                || low_p.contains("/__tests__/"))
+                                || low_p.contains("/__tests__/")
+                                || low_p.contains("/tests/"))
                         {
                             continue;
                         }
@@ -801,7 +802,7 @@ where
                             .then_with(|| b.1.cmp(&a.1))
                             .then_with(|| a.2.cmp(&b.2))
                     });
-                    for (_, _, caller) in orch_hits.into_iter().take(2) {
+                    for (_, _, caller) in orch_hits.into_iter().take(3) {
                         if !topic_promoted.contains(&caller) {
                             topic_promoted.push(caller);
                         }
