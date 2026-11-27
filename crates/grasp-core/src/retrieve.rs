@@ -2254,13 +2254,39 @@ where
         }
     }
 
-    // Only surface high-confidence overflow paths (`score >= admit + 0.25`, e.g. >= 0.75) so
-    // borderline noise files don't clutter leads, and keep `omitted_candidates` 1:1 with the
-    // qualified overflow pool so there is never an unexplained hidden-path mismatch.
+    // Surface high-confidence overflow paths (`score >= admit + 0.25`) PLUS any admitted
+    // candidate containing a symbol whose name directly matches >= 2 query terms/stems
+    // (e.g. a dedicated E2E test verifying the exact behavior), keeping `omitted_candidates` 1:1.
     let returned_paths: HashSet<&str> = final_files.iter().map(|f| f.path.as_str()).collect();
+    let has_strong_sym_match = |path: &str| -> bool {
+        let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(path) else {
+            return false;
+        };
+        let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+        insp.units.into_iter().any(|u| {
+            if u.class_context || u.name == "source" || u.name == "imports" {
+                return false;
+            }
+            let u_low = u.name.to_lowercase();
+            let hits = query_terms
+                .iter()
+                .filter(|qt| {
+                    qt.term.len() >= 4
+                        && (u_low.contains(&qt.term)
+                            || (qt.term.is_ascii()
+                                && qt.term.len() >= 5
+                                && u_low.contains(&qt.term[..5])))
+                })
+                .count();
+            hits >= 2
+        })
+    };
     let mut overflow_all: Vec<&Candidate> = candidates
         .values()
-        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= thresholds.admit + 0.25)
+        .filter(|c| {
+            !returned_paths.contains(c.path.as_str())
+                && (c.score >= thresholds.admit + 0.25 || has_strong_sym_match(&c.path))
+        })
         .collect();
     overflow_all.sort_by(|a, b| {
         b.score
@@ -2532,36 +2558,61 @@ fn promote_intra_file_call_graph(
     }
 
     // Pass A2: promote (or boost lead priority of) up to 3 compact (<= 24-line) domain schema
-    // types (`pub struct`, `export interface`, `export type`) directly referenced in kept
-    // function signatures/bodies so key contracts (e.g. `CacheNamespace`, `CachedEntry`, `TraceEntry`)
-    // never lose their render budget slot to lower-value maintenance helpers.
+    // types (`pub struct`, `export interface`, `export type`) AND any contiguous referenced
+    // top-level `const` block (e.g. `CACHE_SCHEMA`, `MAX_ENTRY_BYTES`) referenced in kept excerpts.
     let mut schema_hits: Vec<(String, usize, usize, usize, bool)> = Vec::new();
+    let mut ref_const_lines: Vec<usize> = Vec::new();
     for (name, &(s, e)) in &decls {
         if promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s)) {
             continue;
         }
         let span_lines = e.saturating_sub(s) + 1;
-        if !(3..=24).contains(&span_lines) {
+        if span_lines > 24 {
             continue;
         }
         let lo = s.saturating_sub(1).min(file_lines.len());
         let hi = e.min(file_lines.len());
         let body = file_lines[lo..hi].join("\n");
-        let is_schema = body.contains("pub struct ")
-            || body.contains("export interface ")
-            || body.contains("export type ")
-            || (span_lines <= 3 && (body.contains("const ") || body.contains("pub const ")));
-        if !is_schema || body.contains("#[arg(") {
-            continue;
-        }
         let sn = short_name(name);
         if sn.len() < 5 {
             continue;
         }
         let refs = active_text.matches(sn.as_str()).count();
-        if refs > 0 {
-            let already_ex = overlaps_existing(&fe.excerpts, s, e);
-            schema_hits.push((name.clone(), s, e, refs, already_ex));
+        if refs == 0 {
+            continue;
+        }
+        if span_lines <= 3 && (body.contains("const ") || body.contains("pub const ")) {
+            if !overlaps_existing(&fe.excerpts, s, e) {
+                for lno in s..=e {
+                    ref_const_lines.push(lno);
+                }
+            }
+            continue;
+        }
+        if span_lines < 3 {
+            continue;
+        }
+        let is_schema = body.contains("pub struct ")
+            || body.contains("export interface ")
+            || body.contains("export type ");
+        if !is_schema || body.contains("#[arg(") {
+            continue;
+        }
+        let already_ex = overlaps_existing(&fe.excerpts, s, e);
+        schema_hits.push((name.clone(), s, e, refs, already_ex));
+    }
+    if !ref_const_lines.is_empty() {
+        ref_const_lines.sort_unstable();
+        ref_const_lines.dedup();
+        let cs = ref_const_lines[0];
+        let mut ce = cs;
+        for &lno in &ref_const_lines[1..] {
+            if lno <= ce + 3 && lno.saturating_sub(cs) < 12 {
+                ce = lno;
+            }
+        }
+        if !overlaps_existing(&fe.excerpts, cs, ce) {
+            promoted.push(("constants".to_string(), cs, ce, 0.91));
         }
     }
     schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
@@ -2716,15 +2767,39 @@ fn promote_intra_file_call_graph(
                     ws -= 1;
                 }
                 let mut we = (ws + win_len - 1).min(e);
-                let max_we = (we + 24).min(e);
-                while we < max_we {
-                    let cur_line = file_lines.get(we.saturating_sub(1)).copied().unwrap_or("");
-                    let cur_indent = cur_line.len() - cur_line.trim_start().len();
-                    let cur = cur_line.trim();
-                    if cur_indent <= body_indent && (cur.ends_with(';') || cur.ends_with('}')) {
+                let max_we = (ws + 95).min(e);
+                // Advance past the current statement AND absorb any immediately following
+                // connected peer-symbol call within 18 lines (e.g. `TraceRecorder::open` +
+                // `Evaluator::new` right after `ReplayBackend::new`).
+                let finish_stmt = |mut end_l: usize| -> usize {
+                    let cap = (end_l + 24).min(max_we);
+                    while end_l < cap {
+                        let cur_line = file_lines.get(end_l.saturating_sub(1)).copied().unwrap_or("");
+                        let cur_indent = cur_line.len() - cur_line.trim_start().len();
+                        let cur = cur_line.trim();
+                        if cur_indent <= body_indent && (cur.ends_with(';') || cur.ends_with('}')) {
+                            break;
+                        }
+                        end_l += 1;
+                    }
+                    end_l
+                };
+                we = finish_stmt(we);
+                for _ in 0..2 {
+                    let look_hi = (we + 14).min(max_we);
+                    if look_hi <= we {
                         break;
                     }
-                    we += 1;
+                    let next_chunk = file_lines[we..look_hi].join("\n");
+                    let has_peer = peer_syms.iter().any(|ps| {
+                        next_chunk.contains(&format!("{ps}("))
+                            || next_chunk.contains(&format!("{ps}::"))
+                    });
+                    if has_peer {
+                        we = finish_stmt(look_hi);
+                    } else {
+                        break;
+                    }
                 }
                 caller_hits.push((name.clone(), ws, we, total_calls, true));
             }
@@ -2802,18 +2877,26 @@ fn promote_intra_file_call_graph(
                 best_test = Some((q_matches, u.name, u.range.start_line, u.range.end_line));
             }
         }
-        if let Some((_, name, s, e)) = best_test
+        if let Some((q_matches, name, s, e)) = best_test
             && !fe.leads.iter().any(|l| l.name == name)
         {
-            fe.leads.push(crate::types::ReadingLead {
-                name,
-                start_line: s,
-                end_line: e,
-                source_byte_start: None,
-                source_byte_end: None,
-                score: 0.72,
-            });
-            added_partial = true;
+            // When a compact (<= 45-line) unit test's name directly matches >= 3 query terms
+            // (e.g. `roundtrips_and_clears_answers_without_storing_source`), surface it as a
+            // direct evidence excerpt in addition to a declaration location lead.
+            if q_matches >= 3 && e.saturating_sub(s) <= 45 && !overlaps_existing(&fe.excerpts, s, e)
+            {
+                promoted.push((name, s, e, 0.90));
+            } else {
+                fe.leads.push(crate::types::ReadingLead {
+                    name,
+                    start_line: s,
+                    end_line: e,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    score: 0.72,
+                });
+                added_partial = true;
+            }
         }
     }
 
