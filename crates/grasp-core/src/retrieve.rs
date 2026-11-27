@@ -2274,8 +2274,13 @@ where
         .map(|c| c.path.clone())
         .collect();
 
-    // Populate zero-cost top 2 Tree-sitter symbol hints (`name@line`) for each overflow path
-    // so agents know why each additional lead qualified without opening it blindly.
+    // Populate zero-cost top 2 Tree-sitter symbol hints (`name@start-end`) for each overflow
+    // path, rewarding symbols referenced directly by returned excerpts (e.g. `SystemOneRequest`).
+    let returned_excerpt_text: String = final_files
+        .iter()
+        .flat_map(|f| f.excerpts.iter().map(|ex| ex.source.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut additional_lead_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in &additional_leads {
         if let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(path) {
@@ -2292,6 +2297,12 @@ where
                 })
                 .map(|u| {
                     let u_low = u.name.to_lowercase();
+                    let short = u.name.rsplit(['.', ':']).next().unwrap_or(&u.name);
+                    let ref_bonus = if short.len() >= 5 && returned_excerpt_text.contains(short) {
+                        6.0
+                    } else {
+                        0.0
+                    };
                     let hits: f64 = query_terms
                         .iter()
                         .filter(|qt| {
@@ -2302,7 +2313,8 @@ where
                                         && u_low.contains(&qt.term[..5])))
                         })
                         .map(|qt| qt.weight)
-                        .sum();
+                        .sum::<f64>()
+                        + ref_bonus;
                     (
                         hits,
                         u.range.start_line,
@@ -2662,19 +2674,34 @@ fn promote_intra_file_call_graph(
             }
             if best_hits >= 2 {
                 let mut ws = s + best_off;
-                // Walk start backwards up to 14 lines to a clean top-level statement boundary
-                // so partial windows never open mid-`else` or mid-expression.
-                let min_ws = ws.saturating_sub(14).max(s);
+                // Determine the enclosing function body's top-level statement indentation
+                // (shallowest non-empty code line inside [s+1, e-1]) and walk `ws` backwards
+                // up to 24 lines so partial windows ALWAYS begin on a true top-level statement
+                // rather than mid-closure or mid-`else`.
+                let body_indent = file_lines[lo.saturating_add(1).min(hi)..hi]
+                    .iter()
+                    .filter_map(|l| {
+                        let t = l.trim();
+                        if t.is_empty() || t.starts_with('}') || t.starts_with("//") {
+                            None
+                        } else {
+                            Some(l.len() - l.trim_start().len())
+                        }
+                    })
+                    .min()
+                    .unwrap_or(4);
+                let min_ws = ws.saturating_sub(24).max(s);
                 while ws > min_ws {
+                    let cur_line = file_lines.get(ws.saturating_sub(1)).copied().unwrap_or("");
+                    let cur_trimmed = cur_line.trim();
+                    let cur_indent = cur_line.len() - cur_line.trim_start().len();
                     let prev_trimmed = file_lines
                         .get(ws.saturating_sub(2))
                         .map(|l| l.trim())
                         .unwrap_or("");
-                    let cur_trimmed = file_lines
-                        .get(ws.saturating_sub(1))
-                        .map(|l| l.trim())
-                        .unwrap_or("");
-                    let clean_start = !cur_trimmed.starts_with('}')
+                    let clean_start = cur_indent <= body_indent
+                        && !cur_trimmed.is_empty()
+                        && !cur_trimmed.starts_with('}')
                         && !cur_trimmed.starts_with("else")
                         && !cur_trimmed.starts_with('.')
                         && (prev_trimmed.is_empty()
@@ -2687,8 +2714,6 @@ fn promote_intra_file_call_graph(
                     ws -= 1;
                 }
                 let mut we = (ws + win_len - 1).min(e);
-                // Extend up to 14 lines to finish an open statement or block cleanly so
-                // excerpts never stop mid-call (e.g. halfway through `Evaluator::new(`).
                 let max_we = (we + 14).min(e);
                 while we < max_we {
                     let cur = file_lines.get(we.saturating_sub(1)).map(|l| l.trim()).unwrap_or("");

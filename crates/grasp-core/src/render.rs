@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 20_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 22_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -405,7 +405,22 @@ pub fn render_result_text(
                         0.0
                     };
                     let sym_bonus = if sym_name_hit { 4.0 } else { 0.0 };
-                    (lead_score * 38.0 + export_bonus + sym_bonus + q_hits) * bp_mult
+                    // Favor concise executable methods (<= 30 lines) over huge helpers when
+                    // scores are close so short core glue (e.g. `send`, `lookup`, `redact`) fits.
+                    let line_cnt_blk = src.lines().count();
+                    let concise_fn_bonus = if !looks_like_boilerplate_block(src)
+                        && (4..=30).contains(&line_cnt_blk)
+                        && (src.contains("fn ")
+                            || src.contains("function ")
+                            || src.contains("async ")
+                            || src.contains("=>"))
+                    {
+                        3.5
+                    } else {
+                        0.0
+                    };
+                    (lead_score * 38.0 + export_bonus + sym_bonus + concise_fn_bonus + q_hits)
+                        * bp_mult
                 })
                 .collect()
         })
@@ -470,7 +485,7 @@ pub fn render_result_text(
                 if !kept_flags[fi][bi]
                     && !is_stub
                     && !looks_like_boilerplate_block(src)
-                    && block_scores[fi][bi] >= 36.0
+                    && block_scores[fi][bi] >= 32.0
                 {
                     candidates.push((fi, bi, block_scores[fi][bi]));
                 }
@@ -823,7 +838,9 @@ pub fn render_result_text(
             lines.push("Declaration locations:".into());
             for (file, _, omitted) in with_leads {
                 lines.push(format!("- {}", quote(&file.path)));
-                for lead in &file.leads {
+                let mut ordered_leads: Vec<&ReadingLead> = file.leads.iter().collect();
+                ordered_leads.sort_by_key(|l| (l.start_line, l.end_line));
+                for lead in ordered_leads {
                     lines.push(format!(
                         "  {}@{}-{}",
                         inline_label(&lead.name),
