@@ -1,0 +1,21 @@
+# Rust build artifacts
+target/
+
+# Local secrets & environment files
+.dev.vars
+.dev.vars.example
+.gitward.json
+.env
+.env.*
+!.env.example
+.local/
+
+# Internal workspace directories (untracked in OSS)
+.crush/
+ref/
+docs/
+evals/
+traces/
+
+# OS metadata
+.DS_Store

@@ -1,0 +1,1847 @@
+use crate::client::{EvalError, EvalMeta, Evaluator};
+use crate::config::{PromptMode, RetrievalStrategy};
+use crate::fs::{FilesystemPolicy, RepoFilesystem, Snapshot, SnapshotOutcome, MAX_ENTRIES};
+use crate::hybrid::{
+    build_hybrid_plan, find_package_siblings, find_ranked_outgoing_imports, find_reverse_importers,
+    query_mentions_tests,
+};
+use crate::prompts::{
+    build_batched_assessment_request, build_navigation_request, decl_summaries_from_ranges,
+    parse_batched_assessment, DirContentSample, DirEntrySummary, DirectoryPreview, DonorEvidence,
+    FilePreview, NavigationItem, NavigationPayload, RelationAnchor,
+};
+use crate::protocol::{estimate_request_tokens, estimate_state_tokens};
+use crate::selection::{select_file, SelectionOutcome, SOURCE_BATCH_LIMIT, WHOLE_FILE_CONTEXT_BYTES};
+use crate::syntax::{build_file_preview, inspect_source, DEFAULT_MAX_UNIT_BYTES};
+use crate::types::{
+    FileEvidence, IssueCount, ProgressSnapshot, RepositoryContext, RetrievalResult,
+    RetrievalStatus, SearchCounts,
+};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::task::JoinSet;
+
+pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
+const MINIMUM_POSITIVE_FLOOD: usize = 32;
+const MAX_NAV_BATCH_ITEMS: usize = 16;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 2_600;
+const DIR_CONTENT_BUDGET_BYTES: usize = 2_800;
+const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
+
+// Hybrid discovery & deep-selection bounds calibrated for multi-thousand-file monorepos.
+const HYBRID_FILE_SEEDS: usize = 32;
+const HYBRID_CONCEPTUAL_DIRS: usize = 10;
+const HYBRID_REV_CALLER_CAP: usize = 4;
+const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
+const HYBRID_PKG_SIBLING_CAP: usize = 6;
+const MAX_ASSESS_FILES: usize = 12;
+const MAX_DEEP_SELECT_FILES: usize = 8;
+const MAX_FOLLOWUP_FILES: usize = 1;
+const MAX_PRE_RANK_CANDIDATES: usize = 16;
+const MAX_RETURNED_FILES: usize = 13;
+const ASSESS_BATCH_SIZE: usize = 6;
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub root: std::path::PathBuf,
+    pub query: String,
+    pub policy: FilesystemPolicy,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    path: String,
+    content_hash: String,
+    score: f64,
+    lexical_score: f64,
+}
+
+pub async fn retrieve<P>(
+    options: SearchOptions,
+    evaluator: Arc<Evaluator>,
+    cancelled: Arc<AtomicBool>,
+    mut on_progress: P,
+) -> Result<RetrievalResult, EvalError>
+where
+    P: FnMut(ProgressSnapshot),
+{
+    let started = Instant::now();
+    let repo = Arc::new(
+        RepoFilesystem::new(&options.root, options.policy.clone(), cancelled.clone()).map_err(
+            |e| EvalError::Provider {
+                status: None,
+                message: format!("failed to open search root: {e}"),
+                split_eligible: false,
+            },
+        )?,
+    );
+
+    let profile = evaluator.profile().clone();
+    let thresholds = profile.thresholds;
+    let max_state_tokens = profile.max_state_tokens;
+    let prompt_mode = profile.prompt_mode;
+    let strategy = profile.strategy;
+    let model = profile.model.clone();
+    let fanout = profile.max_concurrency.clamp(1, 16);
+
+    let mut issues: BTreeMap<String, usize> = BTreeMap::new();
+    let mut provider_failure: Option<String> = None;
+    let mut inspected_files: HashSet<String> = HashSet::new();
+    let mut progress_bytes: u64 = 0;
+    let mut stop = false;
+
+    let mut candidates: HashMap<String, Candidate> = HashMap::new();
+    let mut previews: HashMap<String, FilePreview> = HashMap::new();
+    let mut first_selections: HashMap<String, (String, SelectionOutcome)> = HashMap::new();
+    let mut nav_bytes: usize = 0;
+    let mut positive_scores_seen: usize = 0;
+    let mut strong_score_seen = false;
+    let mut confident_source_seen = false;
+
+    fn record_issue(
+        issues: &mut BTreeMap<String, usize>,
+        provider_failure: &mut Option<String>,
+        stop_flag: &mut bool,
+        kind: &str,
+        count: usize,
+        msg: Option<String>,
+    ) {
+        if (kind == "provider" || kind == "payload-too-large") && provider_failure.is_none() {
+            *provider_failure = msg;
+        }
+        *issues.entry(kind.to_string()).or_insert(0) += count;
+        if matches!(
+            kind,
+            "authentication"
+                | "endpoint_offline"
+                | "request-limit"
+                | "cancelled"
+                | "interrupted"
+                | "low_confidence_budget"
+        ) {
+            *stop_flag = true;
+        }
+    }
+
+    struct NavScoreCtx<'a, P2> {
+        query: &'a str,
+        model: &'a str,
+        prompt_mode: PromptMode,
+        max_state_tokens: usize,
+        fanout: usize,
+        repo: &'a Arc<RepoFilesystem>,
+        evaluator: &'a Arc<Evaluator>,
+        cancelled: &'a Arc<AtomicBool>,
+        nav_bytes: &'a mut usize,
+        positive_scores_seen: &'a mut usize,
+        strong_score_seen: &'a mut bool,
+        confident_source_seen: &'a mut bool,
+        thresholds: crate::config::Thresholds,
+        stop: &'a mut bool,
+        issues: &'a mut BTreeMap<String, usize>,
+        provider_failure: &'a mut Option<String>,
+        on_progress: &'a mut P2,
+        inspected_count: usize,
+        progress_bytes: u64,
+    }
+
+    /// Score NavigationItems in token-budgeted batches with bounded async fan-out,
+    /// automatic batch halving on payload/transient failures, and single-item preview shrinking.
+    async fn score_navigation_items<P2: FnMut(ProgressSnapshot)>(
+        items: Vec<NavigationItem>,
+        anchor: Option<&RelationAnchor>,
+        ctx: &mut NavScoreCtx<'_, P2>,
+    ) -> Vec<(NavigationItem, f64)> {
+        let mut batches: VecDeque<(usize, Vec<NavigationItem>, bool)> = VecDeque::new();
+        let mut current: Vec<NavigationItem> = Vec::new();
+        let mut next_seq = 0usize;
+
+        for mut item in items {
+            let probe_single = build_navigation_request(
+                ctx.model,
+                ctx.prompt_mode,
+                ctx.query,
+                std::slice::from_ref(&item),
+                anchor,
+            );
+            let (single_toks, _, _) = estimate_request_tokens(&probe_single);
+            if single_toks > ctx.max_state_tokens {
+                shrink_nav_item(&mut item, 1_600);
+            }
+            if !current.is_empty() {
+                if current.len() >= MAX_NAV_BATCH_ITEMS {
+                    batches.push_back((next_seq, std::mem::take(&mut current), false));
+                    next_seq += 1;
+                } else {
+                    let mut candidate_batch = current.clone();
+                    candidate_batch.push(item.clone());
+                    let probe = build_navigation_request(
+                        ctx.model,
+                        ctx.prompt_mode,
+                        ctx.query,
+                        &candidate_batch,
+                        anchor,
+                    );
+                    let (st, br, total) = estimate_request_tokens(&probe);
+                    if st > ctx.max_state_tokens
+                        || st + br > ctx.max_state_tokens + 1_100
+                        || total > ctx.max_state_tokens + 2_200
+                    {
+                        batches.push_back((next_seq, std::mem::take(&mut current), false));
+                        next_seq += 1;
+                    }
+                }
+            }
+            current.push(item);
+        }
+        if !current.is_empty() {
+            batches.push_back((next_seq, current, false));
+        }
+
+        let mut ordered_results: Vec<(usize, Vec<(NavigationItem, f64)>)> = Vec::new();
+        let stage = if anchor.is_some() { "anchor" } else { "discover" };
+
+        while !batches.is_empty() && !*ctx.stop && !ctx.cancelled.load(Ordering::Relaxed) {
+            let mut wave: Vec<(usize, Vec<NavigationItem>, bool)> = Vec::new();
+            while wave.len() < ctx.fanout
+                && let Some(entry) = batches.pop_front()
+            {
+                let req = build_navigation_request(
+                    ctx.model,
+                    ctx.prompt_mode,
+                    ctx.query,
+                    &entry.1,
+                    anchor,
+                );
+                let req_bytes = serde_json::to_vec(&req).map(|v| v.len()).unwrap_or(0);
+                let over_flood_budget = *ctx.positive_scores_seen >= MINIMUM_POSITIVE_FLOOD
+                    && *ctx.nav_bytes + req_bytes > NAVIGATION_BYTE_BUDGET;
+                let over_hard_nav_budget = *ctx.nav_bytes + req_bytes > NAVIGATION_BYTE_BUDGET * 2;
+                if !*ctx.confident_source_seen && (over_flood_budget || over_hard_nav_budget) {
+                    *ctx.issues.entry("low_confidence_budget".into()).or_insert(0) += 1;
+                    *ctx.stop = true;
+                    break;
+                }
+                *ctx.nav_bytes += req_bytes;
+                wave.push(entry);
+            }
+            if wave.is_empty() {
+                break;
+            }
+
+            let mut join_set = JoinSet::new();
+            for (seq, batch, shrunk) in wave {
+                let req =
+                    build_navigation_request(ctx.model, ctx.prompt_mode, ctx.query, &batch, anchor);
+                let eval = ctx.evaluator.clone();
+                let repo = ctx.repo.clone();
+                let donors: Vec<(String, String)> = batch
+                    .iter()
+                    .flat_map(|it| it.donor_hashes.iter().cloned())
+                    .collect();
+                join_set.spawn(async move {
+                    let res = eval
+                        .evaluate_scores(
+                            &req,
+                            EvalMeta {
+                                stage,
+                                navigation: true,
+                            },
+                            || {
+                                for (p, h) in &donors {
+                                    if repo.is_unchanged(p, h).is_none() {
+                                        return Err(EvalError::SourceInvalid);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                    (seq, batch, shrunk, res)
+                });
+            }
+
+            let mut wave_outcomes = Vec::new();
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(item) = joined {
+                    wave_outcomes.push(item);
+                }
+            }
+            wave_outcomes.sort_by_key(|(seq, _, _, _)| *seq);
+
+            for (seq, mut batch, shrunk, res) in wave_outcomes {
+                match res {
+                    Ok(scores) => {
+                        (ctx.on_progress)(ProgressSnapshot {
+                            files: ctx.inspected_count,
+                            bytes: ctx.progress_bytes,
+                            requests: ctx.evaluator.metrics().requests,
+                        });
+                        let mut group_scored = Vec::with_capacity(batch.len());
+                        for (i, item) in batch.into_iter().enumerate() {
+                            let s = scores.get(&format!("q{i}")).copied().unwrap_or(0.0);
+                            if s >= ctx.thresholds.weak_ceiling {
+                                *ctx.strong_score_seen = true;
+                            }
+                            if s > ctx.thresholds.admit {
+                                *ctx.positive_scores_seen += 1;
+                            }
+                            group_scored.push((item, s));
+                        }
+                        ordered_results.push((seq, group_scored));
+                    }
+                    Err(err) if err.is_split_eligible() && batch.len() > 1 => {
+                        let mid = batch.len().div_ceil(2);
+                        let right = batch.split_off(mid);
+                        batches.push_front((seq, right, shrunk));
+                        batches.push_front((seq, batch, shrunk));
+                    }
+                    Err(EvalError::PayloadTooLarge { .. }) if !shrunk && batch.len() == 1 => {
+                        shrink_nav_item(&mut batch[0], 1_200);
+                        batches.push_front((seq, batch, true));
+                    }
+                    Err(EvalError::SourceInvalid) => {}
+                    Err(err) => {
+                        let kind = err.kind_str().to_string();
+                        if matches!(
+                            err,
+                            EvalError::Provider { .. } | EvalError::PayloadTooLarge { .. }
+                        ) && ctx.provider_failure.is_none()
+                        {
+                            *ctx.provider_failure = Some(err.to_string());
+                        }
+                        let is_provider = kind == "provider";
+                        *ctx.issues.entry(kind).or_insert(0) += 1;
+                        if err.is_terminal()
+                            || (is_provider
+                                && ctx.issues.get("provider").copied().unwrap_or(0) >= 3
+                                && ctx.evaluator.metrics().input_tokens == 0)
+                        {
+                            *ctx.stop = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        ordered_results.sort_by_key(|(seq, _)| *seq);
+        ordered_results
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 1: Discovery (Hybrid BM25+Symbol+Import vs Hierarchical BFS)
+    // -------------------------------------------------------------------------
+    match strategy {
+        RetrievalStrategy::Hybrid => {
+            let plan = build_hybrid_plan(
+                &repo,
+                &options.query,
+                HYBRID_FILE_SEEDS,
+                HYBRID_CONCEPTUAL_DIRS,
+            );
+            let mut lexical_scores: HashMap<String, f64> = HashMap::new();
+            let mut scored_file_paths: HashSet<String> = HashSet::new();
+
+            // 1a. Build previews in parallel for all lexical+symbol seed files.
+            let seed_pairs: Vec<(Snapshot, f64, FilePreview)> = plan
+                .file_seeds
+                .into_par_iter()
+                .map(|seed| {
+                    let fp = build_nav_file_preview(&seed.snapshot, &options.query);
+                    (seed.snapshot, seed.score, fp)
+                })
+                .collect();
+
+            let mut seed_nav_items = Vec::with_capacity(seed_pairs.len());
+            let mut file_hashes: HashMap<String, String> = HashMap::new();
+            for (snap, lex_score, fp) in seed_pairs {
+                if inspected_files.insert(snap.path.clone()) {
+                    progress_bytes = progress_bytes.saturating_add(snap.source.len() as u64);
+                }
+                lexical_scores.insert(snap.path.clone(), lex_score);
+                scored_file_paths.insert(snap.path.clone());
+                file_hashes.insert(snap.path.clone(), snap.content_hash.clone());
+                previews.insert(snap.path.clone(), fp.clone());
+                seed_nav_items.push(NavigationItem {
+                    path: snap.path.clone(),
+                    payload: NavigationPayload::File { file_preview: fp },
+                    donor_hashes: vec![(snap.path, snap.content_hash)],
+                });
+            }
+
+            on_progress(ProgressSnapshot {
+                files: inspected_files.len(),
+                bytes: progress_bytes,
+                requests: evaluator.metrics().requests,
+            });
+
+            if !seed_nav_items.is_empty() && !stop {
+                let mut nav_ctx = NavScoreCtx {
+                    query: &options.query,
+                    model: &model,
+                    prompt_mode,
+                    max_state_tokens,
+                    fanout,
+                    repo: &repo,
+                    evaluator: &evaluator,
+                    cancelled: &cancelled,
+                    nav_bytes: &mut nav_bytes,
+                    positive_scores_seen: &mut positive_scores_seen,
+                    strong_score_seen: &mut strong_score_seen,
+                    confident_source_seen: &mut confident_source_seen,
+                    thresholds,
+                    stop: &mut stop,
+                    issues: &mut issues,
+                    provider_failure: &mut provider_failure,
+                    on_progress: &mut on_progress,
+                    inspected_count: inspected_files.len(),
+                    progress_bytes,
+                };
+                let classified = score_navigation_items(seed_nav_items, None, &mut nav_ctx).await;
+
+                for (item, score) in classified {
+                    if let NavigationPayload::File { .. } = item.payload
+                        && score > thresholds.admit
+                        && let Some(hash) = file_hashes.get(&item.path)
+                    {
+                        candidates.insert(
+                            item.path.clone(),
+                            Candidate {
+                                path: item.path.clone(),
+                                content_hash: hash.clone(),
+                                score,
+                                lexical_score: lexical_scores
+                                    .get(&item.path)
+                                    .copied()
+                                    .unwrap_or(0.0),
+                            },
+                        );
+                    }
+                }
+
+                // 1b. Conceptual directory fallback ONLY when Seed 1 produced fewer than 3 strong hits.
+                let strong_cutoff = (thresholds.source_display + 0.15).min(0.95);
+                let strong_file_hits = candidates
+                    .values()
+                    .filter(|c| c.score >= strong_cutoff)
+                    .count();
+                let mut extra_dirs: Vec<String> = Vec::new();
+                if strong_file_hits < 3 && !plan.conceptual_dirs.is_empty() && !stop {
+                    let mut dir_items = Vec::new();
+                    for dir in &plan.conceptual_dirs {
+                        if let Some(dp) = preview_directory(&repo, dir) {
+                            dir_items.push(NavigationItem {
+                                path: dir.clone(),
+                                payload: NavigationPayload::Directory { child_preview: dp },
+                                donor_hashes: Vec::new(),
+                            });
+                        }
+                    }
+                    if !dir_items.is_empty() {
+                        let mut nav_ctx = NavScoreCtx {
+                            query: &options.query,
+                            model: &model,
+                            prompt_mode,
+                            max_state_tokens,
+                            fanout,
+                            repo: &repo,
+                            evaluator: &evaluator,
+                            cancelled: &cancelled,
+                            nav_bytes: &mut nav_bytes,
+                            positive_scores_seen: &mut positive_scores_seen,
+                            strong_score_seen: &mut strong_score_seen,
+                            confident_source_seen: &mut confident_source_seen,
+                            thresholds,
+                            stop: &mut stop,
+                            issues: &mut issues,
+                            provider_failure: &mut provider_failure,
+                            on_progress: &mut on_progress,
+                            inspected_count: inspected_files.len(),
+                            progress_bytes,
+                        };
+                        for (item, score) in
+                            score_navigation_items(dir_items, None, &mut nav_ctx).await
+                        {
+                            if score >= thresholds.weak_ceiling {
+                                extra_dirs.push(item.path);
+                            }
+                        }
+                    }
+                }
+
+                // 1c. Bidirectional local + workspace import expansion from top admitted files
+                // (outgoing imports AND reverse callers importing our top hits — zero model calls!).
+                let mut extra_paths: Vec<String> = Vec::new();
+                let mut top_admitted: Vec<&Candidate> = candidates.values().collect();
+                top_admitted.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            b.lexical_score
+                                .partial_cmp(&a.lexical_score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+                let top_target_set: HashSet<String> = top_admitted
+                    .iter()
+                    .take(8)
+                    .map(|c| c.path.clone())
+                    .collect();
+
+                // Reverse callers (surfaces orchestrators like `worker.ts`, `deploy.ts`).
+                let rev_callers = find_reverse_importers(
+                    &repo,
+                    &top_target_set,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    HYBRID_REV_CALLER_CAP,
+                );
+                for caller in rev_callers {
+                    if scored_file_paths.insert(caller.clone()) {
+                        extra_paths.push(caller);
+                    }
+                }
+
+                // Ranked outgoing relative & workspace imports (same-package + query-relevant
+                // siblings beat generic cross-package utility imports).
+                let top_source_pairs: Vec<(String, String)> = top_admitted
+                    .iter()
+                    .take(8)
+                    .map(|c| (c.path.clone(), c.content_hash.clone()))
+                    .collect();
+                let out_imports = find_ranked_outgoing_imports(
+                    &repo,
+                    &top_source_pairs,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    HYBRID_OUTGOING_IMPORT_CAP,
+                );
+                for imported in out_imports {
+                    if scored_file_paths.insert(imported.clone()) {
+                        extra_paths.push(imported);
+                    }
+                }
+
+                // Co-located sibling modules inside the #1-#2 model-confirmed packages.
+                let confirmed_paths: Vec<String> = top_admitted
+                    .iter()
+                    .take(8)
+                    .filter(|c| c.score >= thresholds.weak_ceiling)
+                    .map(|c| c.path.clone())
+                    .collect();
+                let pkg_siblings = find_package_siblings(
+                    &repo,
+                    &confirmed_paths,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    HYBRID_PKG_SIBLING_CAP,
+                );
+                for sib in pkg_siblings {
+                    if scored_file_paths.insert(sib.clone()) {
+                        extra_paths.push(sib);
+                    }
+                }
+
+                // Also pull up to 4 top-level files from any strongly-scored conceptual directory.
+                for dir in extra_dirs.into_iter().take(2) {
+                    let listing = repo.list_dir(&dir);
+                    let mut added = 0;
+                    for entry in listing.entries {
+                        if !entry.is_dir && scored_file_paths.insert(entry.path.clone()) {
+                            extra_paths.push(entry.path);
+                            added += 1;
+                            if added >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Score newly discovered import/conceptual neighbor files in one compact pass.
+                if !extra_paths.is_empty() && !stop && !cancelled.load(Ordering::Relaxed) {
+                    let neighbor_snaps: Vec<Snapshot> = extra_paths
+                        .into_par_iter()
+                        .filter_map(|p| match repo.read_snapshot(&p, true) {
+                            SnapshotOutcome::Ok(s) if s.source.len() <= 1_000_000 => Some(s),
+                            _ => None,
+                        })
+                        .collect();
+                    let neighbor_built: Vec<(Snapshot, FilePreview)> = neighbor_snaps
+                        .into_par_iter()
+                        .map(|snap| {
+                            let fp = build_nav_file_preview(&snap, &options.query);
+                            (snap, fp)
+                        })
+                        .collect();
+                    let mut neighbor_items = Vec::with_capacity(neighbor_built.len());
+                    for (snap, fp) in neighbor_built {
+                        if inspected_files.insert(snap.path.clone()) {
+                            progress_bytes =
+                                progress_bytes.saturating_add(snap.source.len() as u64);
+                        }
+                        file_hashes.insert(snap.path.clone(), snap.content_hash.clone());
+                        previews.insert(snap.path.clone(), fp.clone());
+                        neighbor_items.push(NavigationItem {
+                            path: snap.path.clone(),
+                            payload: NavigationPayload::File { file_preview: fp },
+                            donor_hashes: vec![(snap.path, snap.content_hash)],
+                        });
+                    }
+                    if !neighbor_items.is_empty() {
+                        let mut nav_ctx = NavScoreCtx {
+                            query: &options.query,
+                            model: &model,
+                            prompt_mode,
+                            max_state_tokens,
+                            fanout,
+                            repo: &repo,
+                            evaluator: &evaluator,
+                            cancelled: &cancelled,
+                            nav_bytes: &mut nav_bytes,
+                            positive_scores_seen: &mut positive_scores_seen,
+                            strong_score_seen: &mut strong_score_seen,
+                            confident_source_seen: &mut confident_source_seen,
+                            thresholds,
+                            stop: &mut stop,
+                            issues: &mut issues,
+                            provider_failure: &mut provider_failure,
+                            on_progress: &mut on_progress,
+                            inspected_count: inspected_files.len(),
+                            progress_bytes,
+                        };
+                        let n_classified =
+                            score_navigation_items(neighbor_items, None, &mut nav_ctx).await;
+                        for (item, score) in n_classified {
+                            if score > thresholds.admit
+                                && let Some(hash) = file_hashes.get(&item.path)
+                            {
+                                candidates.insert(
+                                    item.path.clone(),
+                                    Candidate {
+                                        path: item.path.clone(),
+                                        content_hash: hash.clone(),
+                                        score,
+                                        lexical_score: 0.5,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RetrievalStrategy::Hierarchical => {
+            let mut dir_seeds: Vec<String> = vec![String::new()];
+            let mut pruned_dirs: HashMap<String, NavigationItem> = HashMap::new();
+            let mut visited_dirs: HashSet<String> = HashSet::new();
+            let mut source_probes: HashSet<String> = HashSet::new();
+            let mut entries_seen: usize = 0;
+            let mut current_anchor: Option<RelationAnchor> = None;
+            let mut did_anchor_pass = false;
+
+            loop {
+                while !dir_seeds.is_empty() && !stop && entries_seen < MAX_ENTRIES {
+                    let mut level: VecDeque<(String, usize)> =
+                        dir_seeds.drain(..).map(|d| (d, 0usize)).collect();
+                    let mut nav_items: Vec<NavigationItem> = Vec::new();
+                    let mut level_snaps: Vec<Snapshot> = Vec::new();
+                    let mut file_hashes: HashMap<String, String> = HashMap::new();
+
+                    while let Some((dir_path, depth)) = level.pop_front() {
+                        if stop || cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if entries_seen >= MAX_ENTRIES {
+                            record_issue(
+                                &mut issues,
+                                &mut provider_failure,
+                                &mut stop,
+                                "resource_limit",
+                                1,
+                                None,
+                            );
+                            break;
+                        }
+                        if !visited_dirs.insert(dir_path.clone()) {
+                            continue;
+                        }
+                        let listing = repo.list_dir(&dir_path);
+                        for kind in listing.issues {
+                            record_issue(
+                                &mut issues,
+                                &mut provider_failure,
+                                &mut stop,
+                                &kind,
+                                1,
+                                None,
+                            );
+                        }
+                        for entry in listing.entries {
+                            if stop || cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            entries_seen += 1;
+                            if entries_seen > MAX_ENTRIES {
+                                record_issue(
+                                    &mut issues,
+                                    &mut provider_failure,
+                                    &mut stop,
+                                    "resource_limit",
+                                    1,
+                                    None,
+                                );
+                                break;
+                            }
+                            if entry.is_dir {
+                                if depth == 0 {
+                                    level.push_back((entry.path, 1));
+                                } else if let Some(dir_preview) =
+                                    preview_directory(&repo, &entry.path)
+                                {
+                                    let mut item = NavigationItem {
+                                        path: entry.path,
+                                        payload: NavigationPayload::Directory {
+                                            child_preview: dir_preview,
+                                        },
+                                        donor_hashes: Vec::new(),
+                                    };
+                                    if current_anchor.is_some() {
+                                        attach_directory_samples(
+                                            &repo,
+                                            &mut item,
+                                            &mut inspected_files,
+                                            &mut progress_bytes,
+                                        );
+                                    }
+                                    nav_items.push(item);
+                                }
+                            } else {
+                                match repo.read_snapshot(&entry.path, true) {
+                                    SnapshotOutcome::Ok(snap) => {
+                                        if inspected_files.insert(snap.path.clone()) {
+                                            progress_bytes = progress_bytes
+                                                .saturating_add(snap.source.len() as u64);
+                                        }
+                                        file_hashes.insert(
+                                            entry.path.clone(),
+                                            snap.content_hash.clone(),
+                                        );
+                                        level_snaps.push(snap);
+                                    }
+                                    SnapshotOutcome::Excluded(_) => {}
+                                    SnapshotOutcome::Issue(kind) => {
+                                        *issues.entry(kind.to_string()).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let built_previews: Vec<(Snapshot, FilePreview)> = level_snaps
+                        .into_par_iter()
+                        .map(|snap| {
+                            let fp = build_nav_file_preview(&snap, &options.query);
+                            (snap, fp)
+                        })
+                        .collect();
+                    for (snap, fp) in built_previews {
+                        previews.insert(snap.path.clone(), fp.clone());
+                        nav_items.push(NavigationItem {
+                            path: snap.path.clone(),
+                            payload: NavigationPayload::File { file_preview: fp },
+                            donor_hashes: vec![(snap.path, snap.content_hash)],
+                        });
+                    }
+                    nav_items.sort_by(|a, b| a.path.cmp(&b.path));
+
+                    if nav_items.is_empty() || stop {
+                        continue;
+                    }
+
+                    let mut nav_ctx = NavScoreCtx {
+                        query: &options.query,
+                        model: &model,
+                        prompt_mode,
+                        max_state_tokens,
+                        fanout,
+                        repo: &repo,
+                        evaluator: &evaluator,
+                        cancelled: &cancelled,
+                        nav_bytes: &mut nav_bytes,
+                        positive_scores_seen: &mut positive_scores_seen,
+                        strong_score_seen: &mut strong_score_seen,
+                        confident_source_seen: &mut confident_source_seen,
+                        thresholds,
+                        stop: &mut stop,
+                        issues: &mut issues,
+                        provider_failure: &mut provider_failure,
+                        on_progress: &mut on_progress,
+                        inspected_count: inspected_files.len(),
+                        progress_bytes,
+                    };
+                    let classified =
+                        score_navigation_items(nav_items, current_anchor.as_ref(), &mut nav_ctx)
+                            .await;
+
+                    let weak_count = classified
+                        .iter()
+                        .filter(|(_, s)| *s > thresholds.admit && *s < thresholds.weak_ceiling)
+                        .count();
+                    let suppress_weak =
+                        !strong_score_seen && weak_count >= MINIMUM_POSITIVE_FLOOD;
+
+                    for (item, score) in classified {
+                        let admitted = score >= thresholds.weak_ceiling
+                            || (!suppress_weak && score > thresholds.admit);
+                        match item.payload {
+                            NavigationPayload::Directory { .. } => {
+                                if admitted {
+                                    dir_seeds.push(item.path);
+                                } else if current_anchor.is_none() {
+                                    pruned_dirs.insert(item.path.clone(), item);
+                                }
+                            }
+                            NavigationPayload::File { .. } => {
+                                if admitted
+                                    && let Some(hash) = file_hashes.get(&item.path)
+                                {
+                                    let replace = candidates
+                                        .get(&item.path)
+                                        .is_none_or(|prev| score > prev.score);
+                                    if replace {
+                                        candidates.insert(
+                                            item.path.clone(),
+                                            Candidate {
+                                                path: item.path.clone(),
+                                                content_hash: hash.clone(),
+                                                score,
+                                                lexical_score: 0.0,
+                                            },
+                                        );
+                                    }
+                                    if !confident_source_seen
+                                        && source_probes.len() < 4
+                                        && score >= thresholds.weak_ceiling
+                                        && !source_probes.contains(&item.path)
+                                        && let Some(snap) = repo.is_unchanged(&item.path, hash)
+                                        && snap.source.len() <= WHOLE_FILE_CONTEXT_BYTES
+                                    {
+                                        let insp = inspect_source(
+                                            &snap.path,
+                                            &snap.source,
+                                            DEFAULT_MAX_UNIT_BYTES,
+                                        );
+                                        if insp.units.len() <= SOURCE_BATCH_LIMIT {
+                                            source_probes.insert(item.path.clone());
+                                            let p_clone = snap.path.clone();
+                                            let h_clone = snap.content_hash.clone();
+                                            let repo_ref = repo.clone();
+                                            let sel = select_file(
+                                                &snap,
+                                                &options.query,
+                                                score,
+                                                &evaluator,
+                                                None,
+                                                None,
+                                                || {
+                                                    if repo_ref
+                                                        .is_unchanged(&p_clone, &h_clone)
+                                                        .is_some()
+                                                    {
+                                                        Ok(())
+                                                    } else {
+                                                        Err(EvalError::SourceInvalid)
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                            if sel.issues.is_empty()
+                                                && !sel.file.source_omitted
+                                                && sel
+                                                    .file
+                                                    .source_decisions
+                                                    .iter()
+                                                    .any(|d| d.score > thresholds.source_display)
+                                            {
+                                                confident_source_seen = true;
+                                            }
+                                            first_selections
+                                                .insert(item.path.clone(), (hash.clone(), sel));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if did_anchor_pass || stop || pruned_dirs.is_empty() {
+                    break;
+                }
+                did_anchor_pass = true;
+                let anchor = find_relation_anchor(&repo, &candidates, thresholds.admit);
+                let Some(anchor) = anchor else {
+                    break;
+                };
+                let mut rel_items: Vec<NavigationItem> =
+                    pruned_dirs.drain().map(|(_, v)| v).collect();
+                rel_items.sort_by(|a, b| a.path.cmp(&b.path));
+                for item in &mut rel_items {
+                    attach_directory_samples(
+                        &repo,
+                        item,
+                        &mut inspected_files,
+                        &mut progress_bytes,
+                    );
+                }
+                let mut rel_ctx = NavScoreCtx {
+                    query: &options.query,
+                    model: &model,
+                    prompt_mode,
+                    max_state_tokens,
+                    fanout,
+                    repo: &repo,
+                    evaluator: &evaluator,
+                    cancelled: &cancelled,
+                    nav_bytes: &mut nav_bytes,
+                    positive_scores_seen: &mut positive_scores_seen,
+                    strong_score_seen: &mut strong_score_seen,
+                    confident_source_seen: &mut confident_source_seen,
+                    thresholds,
+                    stop: &mut stop,
+                    issues: &mut issues,
+                    provider_failure: &mut provider_failure,
+                    on_progress: &mut on_progress,
+                    inspected_count: inspected_files.len(),
+                    progress_bytes,
+                };
+                let rel_classified =
+                    score_navigation_items(rel_items, Some(&anchor), &mut rel_ctx).await;
+                for (item, score) in rel_classified {
+                    if score > thresholds.admit {
+                        dir_seeds.push(item.path);
+                    }
+                }
+                if dir_seeds.is_empty() {
+                    break;
+                }
+                current_anchor = Some(anchor);
+            }
+
+            if !dir_seeds.is_empty() {
+                record_issue(
+                    &mut issues,
+                    &mut provider_failure,
+                    &mut stop,
+                    "resource_limit",
+                    1,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Order admitted candidates by model nav score (with a gentle preference for primary non-test
+    // code files on close scores so core implementations make the Stage 3 selection window).
+    let pre_rank_score = |c: &Candidate| -> f64 {
+        let lower = c.path.to_ascii_lowercase();
+        let is_test = lower.contains(".test.") || lower.contains(".spec.");
+        let is_doc_or_data = lower.ends_with(".md") || lower.ends_with(".json");
+        let adj = if is_doc_or_data {
+            -0.05
+        } else if is_test {
+            -0.03
+        } else {
+            0.0
+        };
+        c.score + adj
+    };
+    let mut ordered: Vec<Candidate> = candidates.values().cloned().collect();
+    ordered.sort_by(|a, b| {
+        pre_rank_score(b)
+            .partial_cmp(&pre_rank_score(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.lexical_score
+                    .partial_cmp(&a.lexical_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if strategy == RetrievalStrategy::Hybrid && ordered.len() > MAX_PRE_RANK_CANDIDATES {
+        ordered.truncate(MAX_PRE_RANK_CANDIDATES);
+    }
+
+    let mut files: HashMap<String, FileEvidence> = HashMap::new();
+    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    for c in &ordered {
+        if let Some((hash, sel)) = first_selections.remove(&c.path)
+            && hash == c.content_hash
+        {
+            let mut f = sel.file;
+            f.score = c.score;
+            group_counts.insert(c.path.clone(), sel.groups);
+            files.insert(c.path.clone(), f);
+            continue;
+        }
+        files.insert(
+            c.path.clone(),
+            FileEvidence {
+                path: c.path.clone(),
+                content_hash: c.content_hash.clone(),
+                score: c.score,
+                priority: None,
+                roles: Vec::new(),
+                selected: Vec::new(),
+                excerpts: Vec::new(),
+                all_excerpts: Vec::new(),
+                selected_presentation_excerpts: Vec::new(),
+                source_decisions: Vec::new(),
+                leads: Vec::new(),
+                source_omitted: false,
+            },
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Fast Batched Role & Priority Assessment (2 calls for up to 12 files)
+    // Runs BEFORE declaration selection so Stage 3 focuses strictly on top primary files.
+    // -------------------------------------------------------------------------
+    let assess_limit = if strategy == RetrievalStrategy::Hybrid {
+        ordered.len().min(MAX_ASSESS_FILES)
+    } else {
+        ordered.len().min(MAX_ASSESS_FILES * 2)
+    };
+    let mut assessed_map: HashMap<String, (Vec<String>, Option<f64>)> = HashMap::new();
+
+    if !stop && !cancelled.load(Ordering::Relaxed) && assess_limit > 0 {
+        type FileAssessment = (String, Vec<String>, Option<f64>);
+        type AssessOutput = (Vec<String>, Result<Vec<FileAssessment>, EvalError>);
+        type AssessFuture = std::pin::Pin<Box<dyn std::future::Future<Output = AssessOutput> + Send>>;
+
+        let assess_candidates: Vec<(Candidate, FilePreview)> = ordered
+            .iter()
+            .take(assess_limit)
+            .filter_map(|c| previews.get(&c.path).cloned().map(|p| (c.clone(), p)))
+            .collect();
+
+        let mut assess_tasks: VecDeque<AssessFuture> = VecDeque::new();
+
+        for chunk in assess_candidates.chunks(ASSESS_BATCH_SIZE) {
+            let batch_items: Vec<(String, String, FilePreview)> = chunk
+                .iter()
+                .map(|(c, p)| (c.path.clone(), c.content_hash.clone(), p.clone()))
+                .collect();
+            let paths: Vec<String> = batch_items.iter().map(|(p, _, _)| p.clone()).collect();
+            let query = options.query.clone();
+            let eval = evaluator.clone();
+            let repo_ref = repo.clone();
+            let model_clone = model.clone();
+            let admit = thresholds.admit;
+            assess_tasks.push_back(Box::pin(async move {
+                let borrowed: Vec<(&str, &FilePreview)> = batch_items
+                    .iter()
+                    .map(|(p, _, prev)| (p.as_str(), prev))
+                    .collect();
+                let req =
+                    build_batched_assessment_request(&model_clone, prompt_mode, &query, &borrowed);
+                let donors: Vec<(String, String)> = batch_items
+                    .iter()
+                    .map(|(p, h, _)| (p.clone(), h.clone()))
+                    .collect();
+                let r2 = repo_ref.clone();
+                let res = eval
+                    .evaluate(
+                        &req,
+                        EvalMeta {
+                            stage: "assess",
+                            navigation: false,
+                        },
+                        || {
+                            for (p, h) in &donors {
+                                if r2.is_unchanged(p, h).is_none() {
+                                    return Err(EvalError::SourceInvalid);
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .map(|resp| {
+                        let parsed = parse_batched_assessment(
+                            prompt_mode,
+                            batch_items.len(),
+                            &resp.answers,
+                            admit,
+                        );
+                        batch_items
+                            .iter()
+                            .zip(parsed)
+                            .map(|((path, _, _), (roles, prio))| (path.clone(), roles, prio))
+                            .collect()
+                    });
+                (paths, res)
+            }));
+        }
+
+        let mut join_set = JoinSet::new();
+        loop {
+            while join_set.len() < fanout && !stop && !cancelled.load(Ordering::Relaxed) {
+                let Some(fut) = assess_tasks.pop_front() else {
+                    break;
+                };
+                join_set.spawn(fut);
+            }
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let Ok((paths, res)) = joined else {
+                continue;
+            };
+            match res {
+                Ok(items) => {
+                    for (path, roles, prio) in items {
+                        assessed_map.insert(path, (roles, prio));
+                    }
+                }
+                Err(EvalError::SourceInvalid) => {
+                    for p in paths {
+                        mark_omitted(&mut files, &p);
+                    }
+                }
+                Err(err) => {
+                    let kind = err.kind_str().to_string();
+                    let msg = err.to_string();
+                    record_issue(
+                        &mut issues,
+                        &mut provider_failure,
+                        &mut stop,
+                        &kind,
+                        1,
+                        Some(msg),
+                    );
+                }
+            }
+        }
+
+        for (path, (roles, priority)) in &assessed_map {
+            if let Some(fe) = files.get_mut(path)
+                && !fe.source_omitted
+            {
+                fe.roles = roles.clone();
+                fe.priority = *priority;
+            }
+        }
+
+        // Re-order candidates using Stage 1 nav score + Stage 2 assessment priority before
+        // picking the top `deep_count` files for Stage 3 declaration selection!
+        let asks_tests = query_mentions_tests(&options.query);
+        let stage2_rank = |c: &Candidate| -> f64 {
+            let lower = c.path.to_ascii_lowercase();
+            let is_test = lower.contains(".test.")
+                || lower.contains(".spec.")
+                || assessed_map
+                    .get(&c.path)
+                    .is_some_and(|(roles, _)| roles.iter().any(|r| r == "test") && !roles.iter().any(|r| r == "implementation"));
+            let is_impl = assessed_map
+                .get(&c.path)
+                .is_some_and(|(roles, _)| roles.iter().any(|r| r == "implementation"));
+            let base = assessed_map
+                .get(&c.path)
+                .and_then(|(_, p)| *p)
+                .map(|p| 0.50 * c.score + 0.50 * p)
+                .unwrap_or(c.score * 0.82);
+            let role_adj = if is_impl {
+                0.05
+            } else if is_test && !asks_tests {
+                -0.08
+            } else {
+                0.0
+            };
+            base + role_adj
+        };
+        ordered.sort_by(|a, b| {
+            stage2_rank(b)
+                .partial_cmp(&stage2_rank(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+
+    // Recompute adaptive Stage 3 deep-selection window on the priority-ordered candidates.
+    let best_nav = ordered.first().map(|c| c.score).unwrap_or(0.0);
+    let adaptive_floor = (best_nav - 0.32).max(thresholds.admit + 0.05);
+    let deep_count = if strategy == RetrievalStrategy::Hybrid {
+        let qualified = ordered
+            .iter()
+            .take(MAX_DEEP_SELECT_FILES)
+            .filter(|c| c.score >= adaptive_floor)
+            .count();
+        qualified.max(ordered.len().min(5)).min(MAX_DEEP_SELECT_FILES)
+    } else {
+        ordered.len().min(MAX_DEEP_SELECT_FILES * 2)
+    };
+
+    // -------------------------------------------------------------------------
+    // Stage 3 (Concurrent Fan-Out): Declaration Selection on Priority-Ranked Top-K
+    // -------------------------------------------------------------------------
+    if !stop && !cancelled.load(Ordering::Relaxed) {
+        enum SelectTask {
+            Selected {
+                path: String,
+                outcome: Option<Box<SelectionOutcome>>,
+                issue: Option<&'static str>,
+            },
+        }
+
+        let mut pending_tasks: VecDeque<
+            std::pin::Pin<Box<dyn std::future::Future<Output = SelectTask> + Send>>,
+        > = VecDeque::new();
+
+        for c in ordered.iter().take(deep_count) {
+            if !group_counts.contains_key(&c.path) {
+                let c_clone = c.clone();
+                let query = options.query.clone();
+                let eval = evaluator.clone();
+                let repo_ref = repo.clone();
+                pending_tasks.push_back(Box::pin(async move {
+                    let Some(snap) = repo_ref.is_unchanged(&c_clone.path, &c_clone.content_hash)
+                    else {
+                        return SelectTask::Selected {
+                            path: c_clone.path,
+                            outcome: None,
+                            issue: Some("changed"),
+                        };
+                    };
+                    if snap.source.len() > 1_000_000 {
+                        return SelectTask::Selected {
+                            path: c_clone.path,
+                            outcome: None,
+                            issue: Some("source_inspection_limit"),
+                        };
+                    }
+                    let p = c_clone.path.clone();
+                    let h = c_clone.content_hash.clone();
+                    let r2 = repo_ref.clone();
+                    let sel =
+                        select_file(&snap, &query, c_clone.score, &eval, None, None, || {
+                            if r2.is_unchanged(&p, &h).is_some() {
+                                Ok(())
+                            } else {
+                                Err(EvalError::SourceInvalid)
+                            }
+                        })
+                        .await;
+                    SelectTask::Selected {
+                        path: c_clone.path,
+                        outcome: Some(Box::new(sel)),
+                        issue: None,
+                    }
+                }));
+            }
+        }
+
+        let mut join_set = JoinSet::new();
+        loop {
+            while join_set.len() < fanout && !stop && !cancelled.load(Ordering::Relaxed) {
+                let Some(fut) = pending_tasks.pop_front() else {
+                    break;
+                };
+                join_set.spawn(fut);
+            }
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let Ok(SelectTask::Selected {
+                path,
+                outcome,
+                issue,
+            }) = joined
+            else {
+                continue;
+            };
+            match (outcome, issue) {
+                (Some(sel), _) => {
+                    for ic in sel.issues {
+                        if ic.kind != "source-invalid" {
+                            record_issue(
+                                &mut issues,
+                                &mut provider_failure,
+                                &mut stop,
+                                &ic.kind,
+                                ic.count,
+                                sel.provider_failure.clone(),
+                            );
+                        }
+                    }
+                    let mut fe = sel.file;
+                    if let Some((roles, priority)) = assessed_map.get(&path) {
+                        fe.roles = roles.clone();
+                        fe.priority = *priority;
+                        if fe.roles.iter().any(|r| r == "test")
+                            && !fe.selected_presentation_excerpts.is_empty()
+                        {
+                            fe.excerpts = fe.selected_presentation_excerpts.clone();
+                        }
+                    }
+                    group_counts.insert(path.clone(), sel.groups);
+                    files.insert(path, fe);
+                }
+                (None, Some(kind)) => {
+                    if kind == "changed" {
+                        mark_omitted(&mut files, &path);
+                    }
+                    record_issue(&mut issues, &mut provider_failure, &mut stop, kind, 1, None);
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4: Contextual follow-up pass on top-K files with deterministic donors
+    // -------------------------------------------------------------------------
+    if !stop && !cancelled.load(Ordering::Relaxed) && deep_count > 1 {
+        let mut donor_paths: Vec<String> = group_counts.keys().cloned().collect();
+        donor_paths.sort_by(|a, b| {
+            group_counts
+                .get(a)
+                .cmp(&group_counts.get(b))
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut donors: Vec<DonorEvidence> = Vec::new();
+        let mut donor_tokens = 0usize;
+        for path in donor_paths {
+            let Some(c) = candidates.get(&path) else {
+                continue;
+            };
+            let Some(fe) = files.get(&path) else {
+                continue;
+            };
+            if fe.all_excerpts.is_empty() || repo.is_unchanged(&path, &c.content_hash).is_none() {
+                continue;
+            }
+            for ex in &fe.all_excerpts {
+                let candidate_donor = DonorEvidence {
+                    path: path.clone(),
+                    start_line: ex.start_line,
+                    end_line: ex.end_line,
+                    source: ex.source.clone(),
+                };
+                let toks = estimate_state_tokens(
+                    &serde_json::to_value(&candidate_donor).unwrap_or_default(),
+                );
+                if donor_tokens + toks > MAX_DONOR_EVIDENCE_TOKENS {
+                    continue;
+                }
+                donor_tokens += toks;
+                donors.push(candidate_donor);
+            }
+        }
+
+        if !donors.is_empty() {
+            // Only run contextual follow-up on high-ranked files that yielded ZERO displayed
+            // excerpts in Stage 3 (avoids re-scoring files that already produced strong spans).
+            let followup_targets: Vec<&Candidate> = ordered
+                .iter()
+                .take(deep_count)
+                .filter(|c| {
+                    files
+                        .get(&c.path)
+                        .is_some_and(|fe| !fe.source_omitted && fe.excerpts.is_empty())
+                })
+                .take(MAX_FOLLOWUP_FILES)
+                .collect();
+
+            for c in followup_targets {
+                if stop || cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(snap) = repo.is_unchanged(&c.path, &c.content_hash) else {
+                    mark_omitted(&mut files, &c.path);
+                    record_issue(
+                        &mut issues,
+                        &mut provider_failure,
+                        &mut stop,
+                        "changed",
+                        1,
+                        None,
+                    );
+                    continue;
+                };
+                let prev = files.get(&c.path).cloned();
+                let p = c.path.clone();
+                let h = c.content_hash.clone();
+                let repo_ref = repo.clone();
+                let sel = select_file(
+                    &snap,
+                    &options.query,
+                    c.score,
+                    &evaluator,
+                    Some(&donors),
+                    prev.as_ref(),
+                    || {
+                        if repo_ref.is_unchanged(&p, &h).is_some() {
+                            Ok(())
+                        } else {
+                            Err(EvalError::SourceInvalid)
+                        }
+                    },
+                )
+                .await;
+                for ic in sel.issues {
+                    if ic.kind != "source-invalid" {
+                        record_issue(
+                            &mut issues,
+                            &mut provider_failure,
+                            &mut stop,
+                            &ic.kind,
+                            ic.count,
+                            sel.provider_failure.clone(),
+                        );
+                    }
+                }
+                let mut updated = sel.file;
+                if let Some(old) = prev {
+                    updated.roles = old.roles;
+                    updated.priority = old.priority;
+                    if updated.roles.iter().any(|r| r == "test")
+                        && !updated.selected_presentation_excerpts.is_empty()
+                    {
+                        updated.excerpts = updated.selected_presentation_excerpts.clone();
+                    }
+                }
+                files.insert(c.path.clone(), updated);
+            }
+        }
+    }
+
+    // Final freshness check.
+    for c in &ordered {
+        if repo.is_unchanged(&c.path, &c.content_hash).is_none() {
+            mark_omitted(&mut files, &c.path);
+            *issues.entry("changed".into()).or_insert(0) += 1;
+        }
+    }
+
+    if issues.contains_key("authentication") && files.is_empty() {
+        return Err(EvalError::Authentication {
+            status: 401,
+            message: provider_failure.unwrap_or_else(|| "authentication failed".into()),
+        });
+    }
+    if issues.contains_key("endpoint_offline") && files.is_empty() {
+        return Err(EvalError::EndpointOffline(
+            provider_failure.unwrap_or_else(|| "inference endpoint is offline".into()),
+        ));
+    }
+
+    let mut final_files: Vec<FileEvidence> = ordered
+        .iter()
+        .filter_map(|c| files.remove(&c.path))
+        .collect();
+
+    let asks_tests_final = query_mentions_tests(&options.query);
+    let rank_key = |f: &FileEvidence| -> f64 {
+        let max_decl = f
+            .source_decisions
+            .iter()
+            .map(|d| d.score)
+            .fold(0.0_f64, f64::max);
+        let excerpt_boost = if !f.excerpts.is_empty() { 0.06 } else { 0.0 };
+        let is_impl = f.roles.iter().any(|r| r == "implementation");
+        let lower = f.path.to_ascii_lowercase();
+        let is_test = lower.contains(".test.")
+            || lower.contains(".spec.")
+            || (f.roles.iter().any(|r| r == "test") && !is_impl);
+        let role_adj = if is_impl {
+            0.05
+        } else if is_test && !asks_tests_final {
+            -0.08
+        } else {
+            0.0
+        };
+        let base = match f.priority {
+            Some(p) if max_decl > 0.0 => 0.38 * f.score + 0.32 * p + 0.30 * max_decl,
+            Some(p) => 0.50 * f.score + 0.50 * p,
+            None => f.score * 0.80,
+        };
+        base + excerpt_boost + role_adj
+    };
+
+    final_files.sort_by(|a, b| {
+        rank_key(b)
+            .partial_cmp(&rank_key(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    // Prune weak tail files with zero excerpts when strong evidence already exists,
+    // and cap total returned files to keep parent-agent context focused.
+    let tail_keep_threshold = (thresholds.source_display + 0.02).min(0.95);
+    let strong_excerpt_files = final_files.iter().filter(|f| !f.excerpts.is_empty()).count();
+    if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 4 {
+        let mut kept = Vec::with_capacity(final_files.len());
+        for (idx, f) in final_files.into_iter().enumerate() {
+            if idx < 6 || !f.excerpts.is_empty() || f.score >= tail_keep_threshold {
+                kept.push(f);
+            }
+        }
+        final_files = kept;
+    }
+    if strategy == RetrievalStrategy::Hybrid && final_files.len() > MAX_RETURNED_FILES {
+        final_files.truncate(MAX_RETURNED_FILES);
+    }
+
+    // Preserve overflow high-confidence admitted paths as compact 1-line leads so
+    // coding agents never silently lose a real caller/consumer due to the top-K cap.
+    let overflow_cutoff = (thresholds.source_display + 0.08).min(0.95);
+    let returned_paths: HashSet<&str> = final_files.iter().map(|f| f.path.as_str()).collect();
+    let omitted_candidates = candidates.len().saturating_sub(final_files.len());
+    let mut overflow_high: Vec<&Candidate> = candidates
+        .values()
+        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= overflow_cutoff)
+        .collect();
+    overflow_high.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let additional_leads: Vec<String> = overflow_high
+        .into_iter()
+        .take(12)
+        .map(|c| c.path.clone())
+        .collect();
+
+    let repo_ctx = find_repository_context(&repo, &final_files);
+    let metrics = evaluator.metrics();
+    let issue_list: Vec<IssueCount> = issues
+        .into_iter()
+        .map(|(kind, count)| IssueCount { kind, count })
+        .collect();
+
+    let status = if cancelled.load(Ordering::Relaxed) {
+        RetrievalStatus::Interrupted
+    } else if !issue_list.is_empty() {
+        RetrievalStatus::Incomplete
+    } else {
+        RetrievalStatus::Complete
+    };
+
+    Ok(RetrievalResult {
+        schema_version: 1,
+        root: repo.root().display().to_string(),
+        query: options.query,
+        status,
+        files: final_files,
+        additional_leads,
+        omitted_candidates,
+        repository_context: repo_ctx,
+        issues: issue_list,
+        warnings: metrics.cache_issues,
+        provider_failure,
+        counts: SearchCounts {
+            requests: metrics.requests,
+            cache_hits: metrics.cache_hits,
+            inspected_files: inspected_files.len(),
+            input_tokens: metrics.input_tokens,
+            output_tokens: metrics.output_tokens,
+            wall_ms: started.elapsed().as_millis() as u64,
+            server_ms: metrics.server_ms,
+        },
+    })
+}
+
+fn shrink_nav_item(item: &mut NavigationItem, max_bytes: usize) {
+    match &mut item.payload {
+        NavigationPayload::File { file_preview } => {
+            if file_preview.text.len() > max_bytes {
+                let mut cut = max_bytes;
+                while cut > 0 && !file_preview.text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                file_preview.text.truncate(cut);
+                file_preview.preview_bytes = file_preview.text.len();
+                file_preview.truncated = true;
+            }
+            if file_preview.declarations.len() > 16 {
+                file_preview.declarations.truncate(16);
+                file_preview.declaration_index_truncated = true;
+            }
+        }
+        NavigationPayload::Directory { child_preview } => {
+            if child_preview.entries.len() > 24 {
+                child_preview.entries.truncate(24);
+                child_preview.truncated = true;
+            }
+            for s in &mut child_preview.content_samples {
+                if s.source.len() > 160 {
+                    let mut cut = 160;
+                    while cut > 0 && !s.source.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    s.source.truncate(cut);
+                    s.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+fn mark_omitted(files: &mut HashMap<String, FileEvidence>, path: &str) {
+    if let Some(f) = files.get_mut(path) {
+        f.roles.clear();
+        f.priority = None;
+        f.selected.clear();
+        f.excerpts.clear();
+        f.all_excerpts.clear();
+        f.selected_presentation_excerpts.clear();
+        f.source_decisions.clear();
+        f.leads.clear();
+        f.source_omitted = true;
+    }
+}
+
+fn preview_directory(repo: &RepoFilesystem, rel_dir: &str) -> Option<DirectoryPreview> {
+    let listing = repo.list_dir(rel_dir);
+    if !listing.issues.is_empty() && listing.entries.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut sampled_files = 0usize;
+    let mut sampled_directories = 0usize;
+    let mut sampled_extensions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut truncated = false;
+    let mut bytes = 0usize;
+
+    for child in listing.entries {
+        let entry = DirEntrySummary {
+            name: child.name.clone(),
+            kind: if child.is_dir { "directory" } else { "file" },
+        };
+        let sz = child.name.len() + 24;
+        if entries.len() >= 40 || bytes + sz > 1_800 {
+            truncated = true;
+            break;
+        }
+        bytes += sz;
+        if child.is_dir {
+            sampled_directories += 1;
+        } else {
+            sampled_files += 1;
+            let ext = Path::new(&child.name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| format!(".{s}"))
+                .unwrap_or_else(|| "[no extension]".to_string());
+            *sampled_extensions.entry(ext).or_insert(0) += 1;
+        }
+        entries.push(entry);
+    }
+
+    Some(DirectoryPreview {
+        entries,
+        truncated,
+        sampled_files,
+        sampled_directories,
+        sampled_extensions,
+        content_samples: Vec::new(),
+    })
+}
+
+fn attach_directory_samples(
+    repo: &RepoFilesystem,
+    item: &mut NavigationItem,
+    inspected: &mut HashSet<String>,
+    progress_bytes: &mut u64,
+) {
+    let NavigationPayload::Directory {
+        ref mut child_preview,
+    } = item.payload
+    else {
+        return;
+    };
+    let file_names: Vec<String> = child_preview
+        .entries
+        .iter()
+        .filter(|e| e.kind == "file")
+        .map(|e| e.name.clone())
+        .collect();
+    if file_names.is_empty() {
+        return;
+    }
+    let per_file = (DIR_CONTENT_BUDGET_BYTES / file_names.len().max(1)).clamp(80, 640);
+    let mut total_bytes = 0usize;
+    for name in file_names {
+        if total_bytes >= DIR_CONTENT_BUDGET_BYTES {
+            break;
+        }
+        let rel = if item.path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{name}", item.path)
+        };
+        if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&rel, true) {
+            if snap.source.len() > 1_000_000 {
+                continue;
+            }
+            if inspected.insert(snap.path.clone()) {
+                *progress_bytes = progress_bytes.saturating_add(snap.source.len() as u64);
+            }
+            item.donor_hashes.push((snap.path, snap.content_hash));
+            let sample = sample_head_mid_tail(&snap.source, per_file);
+            total_bytes += sample.len();
+            child_preview.content_samples.push(DirContentSample {
+                name,
+                truncated: snap.source.len() > per_file,
+                source: sample,
+            });
+        }
+    }
+}
+
+fn sample_head_mid_tail(src: &str, budget: usize) -> String {
+    if src.len() <= budget {
+        return src.to_string();
+    }
+    let part = (budget / 3).max(24);
+    let slice_utf8 = |start: usize, max_len: usize| -> &str {
+        let mut s = start.min(src.len());
+        while s < src.len() && !src.is_char_boundary(s) {
+            s += 1;
+        }
+        let mut e = (s + max_len).min(src.len());
+        while e > s && !src.is_char_boundary(e) {
+            e -= 1;
+        }
+        &src[s..e]
+    };
+    let mid_start = (src.len() / 2).saturating_sub(part / 2);
+    let tail_start = src.len().saturating_sub(part);
+    format!(
+        "{}\n...\n{}\n...\n{}",
+        slice_utf8(0, part),
+        slice_utf8(mid_start, part),
+        slice_utf8(tail_start, part)
+    )
+}
+
+fn build_nav_file_preview(snap: &Snapshot, query: &str) -> FilePreview {
+    let qp = build_file_preview(&snap.path, &snap.source, query, FILE_PREVIEW_BUDGET_BYTES);
+    let ext = Path::new(&snap.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    FilePreview {
+        size_bytes: snap.source.len(),
+        extension: ext,
+        text: qp.text,
+        preview_bytes: qp.preview_bytes,
+        truncated: qp.truncated,
+        range: qp.range_label,
+        declarations: decl_summaries_from_ranges(&qp.declarations),
+        declaration_index_truncated: qp.declaration_index_truncated,
+    }
+}
+
+fn find_relation_anchor(
+    repo: &RepoFilesystem,
+    candidates: &HashMap<String, Candidate>,
+    admit_threshold: f64,
+) -> Option<RelationAnchor> {
+    let mut sorted: Vec<&Candidate> = candidates.values().collect();
+    sorted.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    for c in sorted {
+        if c.score <= admit_threshold {
+            break;
+        }
+        let Some(snap) = repo.is_unchanged(&c.path, &c.content_hash) else {
+            continue;
+        };
+        let insp = inspect_source(
+            &snap.path,
+            &snap.source,
+            snap.source.len().max(DEFAULT_MAX_UNIT_BYTES),
+        );
+        let mut syms: BTreeSet<String> = BTreeSet::new();
+        for u in &insp.units {
+            if u.class_context
+                && let Some(owner) = u.name.split('.').next()
+                && !owner.is_empty()
+            {
+                syms.insert(owner.to_string());
+            }
+        }
+        if !syms.is_empty() && syms.len() <= 24 {
+            return Some(RelationAnchor {
+                path: c.path.clone(),
+                symbols: syms.into_iter().collect(),
+            });
+        }
+    }
+    None
+}
+
+fn find_repository_context(repo: &RepoFilesystem, files: &[FileEvidence]) -> RepositoryContext {
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
+    dirs.insert(String::new());
+    for f in files {
+        let mut cur = Path::new(&f.path).parent();
+        while let Some(p) = cur {
+            let s = p.to_string_lossy().to_string();
+            if s.is_empty() || s == "." {
+                break;
+            }
+            dirs.insert(s);
+            cur = p.parent();
+        }
+    }
+    let mut instruction_files = Vec::new();
+    let mut incomplete = false;
+    for dir in dirs {
+        let rel = if dir.is_empty() {
+            "AGENTS.md".to_string()
+        } else {
+            format!("{dir}/AGENTS.md")
+        };
+        match repo.lookup_eligible_file(&rel) {
+            Ok(true) => instruction_files.push(rel),
+            Ok(false) => {}
+            Err(_) => incomplete = true,
+        }
+    }
+    RepositoryContext {
+        instruction_files,
+        instruction_lookup_incomplete: incomplete,
+    }
+}

@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run tests
+        run: |
+          cargo test --workspace
+          cargo test -p grasp-core --no-default-features
+      - name: Run clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p grasp-core --no-default-features --all-targets -- -D warnings
+      - name: Build release binary
+        run: cargo build --release -p grasp-cli
+      - name: Verify CLI smoke check
+        run: |
+          ./target/release/grasp --help
+          ./target/release/grasp files .
+      - name: Verify embedded SKILL.md parity
+        run: diff -u crates/grasp-cli/assets/SKILL.md skills/grasp/SKILL.md
+      - name: Hygiene check
+        run: |
+          if git grep -iE 'execute-api\.[a-z0-9-]+\.amazonaws\.com|/Users/[a-zA-Z0-9._-]+/workspace|LOGIN_TE|LGATE|feat-router|dunepages' -- ':!.github/workflows/ci.yml'; then
+            echo "Found private endpoint, internal identifier, or local workspace path in tracked files."
+            exit 1
+          fi

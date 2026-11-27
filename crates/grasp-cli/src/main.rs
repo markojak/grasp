@@ -1,0 +1,687 @@
+mod auth;
+mod skill;
+
+use anyhow::{anyhow, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use grasp_core::cache::{CacheOptions, EvaluationCache};
+use grasp_core::client::{
+    build_http_backend, DecisionBackend, Evaluator, ReplayBackend, PARSER_VERSION, PROMPT_VERSION,
+};
+use grasp_core::config::{
+    cache_dir, config_file_path, load_app_config, resolve_profile, save_app_config, ProfileConfig,
+    ProfileOverrides, PromptMode, RetrievalStrategy, ScoringMode,
+};
+use grasp_core::file_types::parse_file_types;
+use grasp_core::fs::{FilesystemPolicy, RepoFilesystem};
+use grasp_core::render::{
+    render_inventory_text, render_result_json, render_result_text, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_SOURCE_BYTES,
+};
+use grasp_core::retrieve::{retrieve, SearchOptions};
+use grasp_core::trace::{ReplayStore, TraceRecorder};
+use grasp_core::types::RetrievalStatus;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StrategyArg {
+    Hybrid,
+    Hierarchical,
+}
+
+impl From<StrategyArg> for RetrievalStrategy {
+    fn from(v: StrategyArg) -> Self {
+        match v {
+            StrategyArg::Hybrid => RetrievalStrategy::Hybrid,
+            StrategyArg::Hierarchical => RetrievalStrategy::Hierarchical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PromptModeArg {
+    Noul,
+    ScoreChoice,
+}
+
+impl From<PromptModeArg> for PromptMode {
+    fn from(v: PromptModeArg) -> Self {
+        match v {
+            PromptModeArg::Noul => PromptMode::Noul,
+            PromptModeArg::ScoreChoice => PromptMode::ScoreChoice,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScoringModeArg {
+    Json,
+    Logprobs,
+}
+
+impl From<ScoringModeArg> for ScoringMode {
+    fn from(v: ScoringModeArg) -> Self {
+        match v {
+            ScoringModeArg::Json => ScoringMode::Json,
+            ScoringModeArg::Logprobs => ScoringMode::Logprobs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+struct PolicyArgs {
+    /// Include hidden files and directories
+    #[arg(long)]
+    hidden: bool,
+    /// Ignore .gitignore and .ignore rules
+    #[arg(long)]
+    no_ignore: bool,
+    /// Include dependency/build directories (node_modules, target, dist, etc.)
+    #[arg(long)]
+    include_dependencies: bool,
+    /// Include sensitive filenames, private keys, and high-entropy secret matches
+    #[arg(long)]
+    include_sensitive: bool,
+    /// Only search these comma-separated file categories (repeatable)
+    #[arg(long = "only", value_name = "TYPES")]
+    only: Vec<String>,
+    /// Exclude these comma-separated file categories (repeatable; wins over --only)
+    #[arg(long = "exclude-types", value_name = "TYPES")]
+    exclude_types: Vec<String>,
+    /// Skip paths matching a root-relative gitignore pattern (repeatable)
+    #[arg(long = "exclude", value_name = "PATTERN")]
+    exclude: Vec<String>,
+}
+
+impl PolicyArgs {
+    fn into_policy(self) -> Result<FilesystemPolicy> {
+        let only = parse_file_types(&self.only)?;
+        let exclude_types = parse_file_types(&self.exclude_types)?;
+        for pat in &self.exclude {
+            if pat.trim().is_empty()
+                || pat.starts_with('!')
+                || pat.starts_with('#')
+                || pat.contains('\n')
+                || pat.contains('\r')
+            {
+                anyhow::bail!(
+                    "--exclude takes a gitignore pattern without a leading ! or # or newlines"
+                );
+            }
+        }
+        let mut exclude = self.exclude;
+        exclude.sort();
+        exclude.dedup();
+        Ok(FilesystemPolicy {
+            only,
+            exclude_types,
+            hidden: self.hidden,
+            no_ignore: self.no_ignore,
+            include_dependencies: self.include_dependencies,
+            include_sensitive: self.include_sensitive,
+            exclude,
+        })
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "grasp",
+    version,
+    about = "Semantic code retrieval powered by a System 1 or OpenAI-compatible decision model",
+    subcommand_negates_reqs = true,
+    args_conflicts_with_subcommands = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Natural-language behavioral question to search for
+    query: Option<String>,
+
+    /// Root directory to search (defaults to current working directory)
+    root: Option<PathBuf>,
+
+    /// Named profile from ~/.config/grasp/config.toml
+    #[arg(long)]
+    profile: Option<String>,
+
+    /// Optional dotenv file to load credentials from
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
+    /// Record exact requests/responses (without credentials) to DIR/trace.jsonl
+    #[arg(long, value_name = "DIR")]
+    trace: Option<PathBuf>,
+
+    /// Replay responses offline from DIR/trace.jsonl (zero network calls)
+    #[arg(long, value_name = "DIR")]
+    replay: Option<PathBuf>,
+
+    /// Discovery strategy (hybrid BM25+symbol+import seeding vs pure hierarchical BFS)
+    #[arg(long, value_enum)]
+    strategy: Option<StrategyArg>,
+
+    /// Decision prompt primitive mode (boolean noul vs calibrated ordinal score + choice)
+    #[arg(long, value_enum)]
+    prompt_mode: Option<PromptModeArg>,
+
+    /// Override OpenAI-compatible scoring mode (batched json vs token logprobs)
+    #[arg(long, value_enum)]
+    scoring_mode: Option<ScoringModeArg>,
+
+    /// Disable disk cache reads and writes
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Override maximum concurrent provider requests
+    #[arg(long)]
+    concurrency: Option<usize>,
+
+    /// Maximum provider requests before bounding search
+    #[arg(long, default_value_t = 1_000)]
+    max_requests: usize,
+
+    /// Cap verbatim source bytes (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_MAX_SOURCE_BYTES)]
+    max_source_bytes: usize,
+
+    /// Cap total stdout bytes for text output (0 = unlimited)
+    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
+    max_output_bytes: usize,
+
+    /// Omit trailing declaration locations section
+    #[arg(long)]
+    no_locations: bool,
+
+    #[command(flatten)]
+    policy: PolicyArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+struct AuthCommandArgs {
+    #[arg(long)]
+    profile: Option<String>,
+    /// Provider preset ID (typesafe, openrouter, ollama, llama-cpp, vllm, local-systemone, openai, systemone-custom, openai-custom, or custom from providers.toml)
+    #[arg(long)]
+    preset: Option<String>,
+    /// Wire protocol (systemone | openai-chat)
+    #[arg(long)]
+    protocol: Option<String>,
+    /// Scoring mode for openai-chat endpoints (json | logprobs)
+    #[arg(long)]
+    scoring_mode: Option<String>,
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Custom relative path template for decision requests (supports {model})
+    #[arg(long)]
+    decision_path: Option<String>,
+    /// Custom relative path for health checks
+    #[arg(long)]
+    health_path: Option<String>,
+    /// Optional relative path for token identity lookup
+    #[arg(long)]
+    whoami_path: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    /// Auth kind (bearer | basic | header | none)
+    #[arg(long = "auth")]
+    auth_kind: Option<String>,
+    /// Header name when --auth header (defaults to x-api-key)
+    #[arg(long)]
+    header_name: Option<String>,
+    /// Store an env-var reference instead of an inline token (e.g. OPENROUTER_API_KEY)
+    #[arg(long)]
+    token_env: Option<String>,
+    #[arg(long)]
+    username: Option<String>,
+    /// Extra HTTP header in Name=Value form (repeatable)
+    #[arg(long = "header", value_name = "NAME=VALUE")]
+    headers: Vec<String>,
+    /// Set OpenRouter provider.require_parameters=true
+    #[arg(long)]
+    require_parameters: bool,
+    #[arg(long)]
+    max_state_tokens: Option<usize>,
+    #[arg(long)]
+    concurrency: Option<usize>,
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Configure non-interactively (reads bearer token / password from stdin when needed)
+    #[arg(long)]
+    stdin: bool,
+    /// Set this profile as the default even when other profiles already exist
+    #[arg(long)]
+    set_default: bool,
+    /// Skip live connection check
+    #[arg(long)]
+    no_verify: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Configure credentials and model backend interactively or non-interactively (--stdin)
+    Auth(Box<AuthCommandArgs>),
+    /// List, switch, or remove saved model profiles
+    Profiles {
+        #[command(subcommand)]
+        action: Option<ProfileAction>,
+    },
+    /// Verify connectivity and model response with a synthetic decision
+    Doctor {
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+    },
+    /// Preview eligible files and bytes without making any model calls
+    Files {
+        root: Option<PathBuf>,
+        /// List every eligible relative path
+        #[arg(long)]
+        list: bool,
+        /// Emit JSON inventory
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
+    /// Manage local evaluation cache
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+    /// Install the embedded grasp agent skill (Devin, Claude Code, Codex)
+    Skill {
+        /// Target agent(s) to install for (devin, claude, codex; repeatable)
+        #[arg(long = "agent", value_name = "NAME")]
+        agents: Vec<String>,
+        /// Install user-wide instead of into the current project
+        #[arg(long)]
+        global: bool,
+        /// Skip interactive prompts (installs for all supported agents if --agent omitted)
+        #[arg(long)]
+        yes: bool,
+        /// Print the embedded SKILL.md to stdout without writing files
+        #[arg(long = "print")]
+        print_only: bool,
+        /// Target project directory (defaults to current working directory)
+        root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProfileAction {
+    /// List saved profiles
+    List,
+    /// Set the default profile
+    Use { name: String },
+    /// Remove a saved profile
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheAction {
+    /// Clear all cached model answers
+    Clear,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    {
+        let flag = cancelled.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    let cli = Cli::parse();
+    match run(cli, cancelled.clone()).await {
+        Ok(code) => code,
+        Err(err) => {
+            if cancelled.load(Ordering::Relaxed) {
+                let _ = writeln!(std::io::stderr(), "Interrupted.");
+                return ExitCode::from(130);
+            }
+            let _ = writeln!(std::io::stderr(), "Error: {err:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
+    if let Some(cmd) = cli.command {
+        return match cmd {
+            Commands::Auth(a) => {
+                let a = *a;
+                auth::run_auth(
+                    auth::AuthCliArgs {
+                        profile: a.profile,
+                        preset: a.preset,
+                        protocol: a.protocol,
+                        scoring_mode: a.scoring_mode,
+                        base_url: a.base_url,
+                        decision_path: a.decision_path,
+                        health_path: a.health_path,
+                        whoami_path: a.whoami_path,
+                        model: a.model,
+                        auth_kind: a.auth_kind,
+                        header_name: a.header_name,
+                        token_env: a.token_env,
+                        username: a.username,
+                        headers: a.headers,
+                        require_parameters: a.require_parameters,
+                        max_state_tokens: a.max_state_tokens,
+                        concurrency: a.concurrency,
+                        timeout_ms: a.timeout_ms,
+                        stdin: a.stdin,
+                        set_default: a.set_default,
+                        no_verify: a.no_verify,
+                    },
+                    cancelled,
+                )
+                .await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Profiles { action } => {
+                run_profiles(action.unwrap_or(ProfileAction::List))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Doctor { profile, env_file } => {
+                let (name, prof) = resolve_profile(&ProfileOverrides {
+                    profile,
+                    env_file,
+                    ..Default::default()
+                })?;
+                let detail = auth::verify_profile(&name, &prof, cancelled).await?;
+                println!("grasp doctor OK [{name}]: {detail}");
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Files {
+                root,
+                list,
+                format,
+                policy,
+            } => {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
+                let fs_policy = policy.into_policy()?;
+                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())?;
+                let inv = repo.inventory(list, |_| {});
+                match format {
+                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&inv)?),
+                    OutputFormat::Text => print!("{}", render_inventory_text(&inv, 20)),
+                }
+                Ok(exit_code_for_status(inv.status, !inv.issues.is_empty()))
+            }
+            Commands::Cache { action } => match action {
+                CacheAction::Clear => {
+                    let cache = EvaluationCache::new(CacheOptions::new(cache_dir(), true));
+                    cache.clear()?;
+                    println!("Cache cleared.");
+                    Ok(ExitCode::SUCCESS)
+                }
+            },
+            Commands::Skill {
+                agents,
+                global,
+                yes,
+                print_only,
+                root,
+            } => {
+                skill::run_skill(skill::SkillCliArgs {
+                    agents,
+                    global,
+                    yes,
+                    print_only,
+                    root,
+                })?;
+                Ok(ExitCode::SUCCESS)
+            }
+        };
+    }
+
+    let query = cli
+        .query
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| anyhow!("Provide a search question. Run `grasp --help` for usage."))?;
+    let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
+    let policy = cli.policy.into_policy()?;
+    let policy_version = policy.fingerprint();
+
+    let overrides = ProfileOverrides {
+        profile: cli.profile,
+        concurrency: cli.concurrency,
+        strategy: cli.strategy.map(Into::into),
+        prompt_mode: cli.prompt_mode.map(Into::into),
+        scoring_mode: cli.scoring_mode.map(Into::into),
+        env_file: cli.env_file,
+        ..Default::default()
+    };
+    let (profile_name, profile) = if cli.replay.is_some() {
+        resolve_profile(&overrides).unwrap_or_else(|_| {
+            let mut p = ProfileConfig::default();
+            if let Some(s) = overrides.strategy {
+                p.strategy = s;
+            }
+            if let Some(pm) = overrides.prompt_mode {
+                p.prompt_mode = pm;
+            }
+            if let Some(sm) = overrides.scoring_mode {
+                p.scoring_mode = sm;
+            }
+            ("replay".to_string(), p)
+        })
+    } else {
+        resolve_profile(&overrides)?
+    };
+
+    let cache = if cli.no_cache || cli.replay.is_some() {
+        None
+    } else {
+        Some(Arc::new(EvaluationCache::new(CacheOptions::new(
+            cache_dir(),
+            true,
+        ))))
+    };
+
+    // Guard against --trace X --replay X destroying the trace file before replay loads it.
+    if let (Some(trace_dir), Some(replay_dir)) = (&cli.trace, &cli.replay) {
+        let trace_file = trace_dir.join("trace.jsonl");
+        let replay_file = if replay_dir.is_file() {
+            replay_dir.clone()
+        } else {
+            replay_dir.join("trace.jsonl")
+        };
+        let same_target = trace_file == replay_file
+            || match (
+                std::fs::canonicalize(trace_dir),
+                std::fs::canonicalize(replay_dir),
+            ) {
+                (Ok(a), Ok(b)) => a == b || a.join("trace.jsonl") == b,
+                _ => false,
+            };
+        if same_target {
+            anyhow::bail!(
+                "--trace and --replay cannot target the same file ({})",
+                replay_file.display()
+            );
+        }
+    }
+
+    // Load ReplayStore BEFORE opening TraceRecorder so replay data is always read first.
+    let backend: Arc<dyn DecisionBackend> = if let Some(replay_dir) = cli.replay {
+        let store = ReplayStore::load(&replay_dir)?;
+        let ns = grasp_core::cache::CacheNamespace {
+            protocol: profile.protocol.as_str().to_string(),
+            scoring_mode: profile.scoring_mode.as_str().to_string(),
+            endpoint: profile.decision_url(),
+            model: profile.model.clone(),
+            policy_version: policy_version.clone(),
+            prompt_version: format!(
+                "{PROMPT_VERSION}-{:?}-{}",
+                profile.prompt_mode,
+                grasp_core::prompts::prompt_fingerprint(profile.prompt_mode)
+            ),
+            parser_version: PARSER_VERSION.to_string(),
+        };
+        Arc::new(ReplayBackend::new(store, ns))
+    } else {
+        build_http_backend(profile.clone(), cli.max_requests.max(1), cancelled.clone())?
+    };
+
+    let trace = match cli.trace {
+        Some(dir) => Some(Arc::new(TraceRecorder::open(&dir)?)),
+        None => None,
+    };
+
+    let evaluator = Arc::new(Evaluator::new(
+        profile_name,
+        profile,
+        policy_version,
+        backend,
+        cache,
+        trace,
+    ));
+
+    let show_progress = std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var_os("CI").is_none();
+
+    let result = retrieve(
+        SearchOptions {
+            root,
+            query,
+            policy,
+        },
+        evaluator,
+        cancelled.clone(),
+        |snap| {
+            if show_progress {
+                let _ = write!(
+                    std::io::stderr(),
+                    "\rgrasp: {} files scanned, {} KiB, {} model calls...",
+                    snap.files,
+                    snap.bytes / 1024,
+                    snap.requests
+                );
+                let _ = std::io::stderr().flush();
+            }
+        },
+    )
+    .await?;
+
+    if show_progress {
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+
+    match cli.format {
+        OutputFormat::Json => println!("{}", render_result_json(&result)?),
+        OutputFormat::Text => print!(
+            "{}",
+            render_result_text(
+                &result,
+                cli.max_source_bytes,
+                cli.max_output_bytes,
+                cli.no_locations,
+            )
+        ),
+    }
+
+    let has_operational_issue = result.issues.iter().any(|i| {
+        !matches!(
+            i.kind.as_str(),
+            "low_confidence_budget" | "request-limit" | "resource_limit"
+        )
+    });
+    Ok(exit_code_for_status(result.status, has_operational_issue))
+}
+
+fn run_profiles(action: ProfileAction) -> Result<()> {
+    let mut cfg = load_app_config()?;
+    match action {
+        ProfileAction::List => {
+            if cfg.profiles.is_empty() {
+                println!(
+                    "No profiles configured in {}. Run `grasp auth` or set TYPESAFE_API_KEY / OPENROUTER_API_KEY.",
+                    config_file_path().display()
+                );
+                return Ok(());
+            }
+            for (name, p) in &cfg.profiles {
+                let marker = if name == &cfg.default_profile { "*" } else { " " };
+                let proto = match p.protocol {
+                    grasp_core::config::ProtocolKind::SystemOne => "systemone".to_string(),
+                    grasp_core::config::ProtocolKind::OpenAiChat => {
+                        format!("openai-chat/{}", p.scoring_mode.as_str())
+                    }
+                };
+                println!(
+                    "{marker} {name}  ({proto}, {}, model={}, auth={})",
+                    p.display_host(),
+                    p.model,
+                    p.auth.as_str()
+                );
+            }
+        }
+        ProfileAction::Use { name } => {
+            if !cfg.profiles.contains_key(&name) {
+                anyhow::bail!("unknown profile `{name}`");
+            }
+            cfg.default_profile = name.clone();
+            save_app_config(&cfg)?;
+            println!("Default profile set to `{name}`.");
+        }
+        ProfileAction::Remove { name } => {
+            if cfg.profiles.shift_remove(&name).is_none() {
+                anyhow::bail!("unknown profile `{name}`");
+            }
+            if cfg.default_profile == name {
+                cfg.default_profile = cfg
+                    .profiles
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "default".to_string());
+            }
+            save_app_config(&cfg)?;
+            println!("Removed profile `{name}`.");
+        }
+    }
+    Ok(())
+}
+
+fn exit_code_for_status(status: RetrievalStatus, has_operational_issue: bool) -> ExitCode {
+    match status {
+        RetrievalStatus::Interrupted => ExitCode::from(130),
+        RetrievalStatus::Complete => ExitCode::SUCCESS,
+        RetrievalStatus::Incomplete => {
+            if has_operational_issue {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}

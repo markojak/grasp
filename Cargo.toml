@@ -1,0 +1,47 @@
+[workspace]
+members = [
+    "crates/grasp-core",
+    "crates/grasp-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/markojak/grasp"
+keywords = ["search", "grep", "semantic-search", "code-search", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+async-trait = "0.1.92"
+base64 = "0.23.1"
+clap = { version = "4.6.8", features = ["derive", "env"] }
+cliclack = "0.5.7"
+directories = "6.0.0"
+hex = "0.4.3"
+ignore = "0.4.34"
+indexmap = { version = "2.14.2", features = ["serde"] }
+rayon = "1.12.0"
+regex = "1.13.1"
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls-native-roots", "gzip"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "fs"] }
+toml = "0.9.8"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tree-sitter = "0.25.10"
+tree-sitter-go = "0.25.0"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+unicode-normalization = "0.1.26"
+url = "2.5.8"
+wiremock = "0.6.5"

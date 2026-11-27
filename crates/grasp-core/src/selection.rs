@@ -1,0 +1,623 @@
+use crate::client::{EvalError, EvalMeta, Evaluator};
+use crate::config::PromptMode;
+use crate::fs::Snapshot;
+use crate::hybrid::{extract_weighted_terms, query_mentions_tests};
+use crate::prompts::{build_declaration_request, DeclSummary, DonorEvidence};
+use crate::protocol::{estimate_request_tokens, estimate_text_tokens};
+use crate::syntax::{inspect_source, split_text_units, LineIndex, SourceUnit};
+use crate::types::{
+    EvidenceRange, Excerpt, FileEvidence, IssueCount, LineRange, ReadingLead, SourceDecision,
+};
+use std::collections::{BTreeMap, HashMap};
+
+pub const SOURCE_UNIT_BYTES: usize = 12_000;
+pub const WHOLE_FILE_CONTEXT_BYTES: usize = 12_000;
+pub const SOURCE_BATCH_LIMIT: usize = 24;
+const MAX_GROUPS_CODE_FILE: usize = 3;
+const MAX_GROUPS_TEST_FILE: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ByteSpan {
+    start: usize,
+    end: usize,
+}
+
+fn merge_spans(mut spans: Vec<ByteSpan>) -> Vec<ByteSpan> {
+    spans.retain(|s| s.end > s.start);
+    spans.sort();
+    let mut merged: Vec<ByteSpan> = Vec::new();
+    for span in spans {
+        if let Some(last) = merged.last_mut()
+            && span.start <= last.end
+        {
+            last.end = last.end.max(span.end);
+            continue;
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+pub struct SelectionOutcome {
+    pub file: FileEvidence,
+    pub declarations: Vec<(String, LineRange)>,
+    pub groups: usize,
+    pub issues: Vec<IssueCount>,
+    pub provider_failure: Option<String>,
+}
+
+/// Inspect a candidate file, group its declarations within the model's token window, score each
+/// declaration via the decision backend (supporting both `Noul` and `ScoreChoice` modes), and build
+/// donor + presentation excerpts with comment-absorbing context windows.
+pub async fn select_file<F>(
+    snapshot: &Snapshot,
+    query: &str,
+    file_score: f64,
+    evaluator: &Evaluator,
+    selected_evidence: Option<&[DonorEvidence]>,
+    previous: Option<&FileEvidence>,
+    check_fresh: F,
+) -> SelectionOutcome
+where
+    F: Fn() -> Result<(), EvalError>,
+{
+    let thresholds = evaluator.profile().thresholds;
+    let max_state_tokens = evaluator.profile().max_state_tokens;
+    let max_branch_tokens = evaluator.profile().max_branch_tokens;
+    let prompt_mode = evaluator.profile().prompt_mode;
+    let model = evaluator.profile().model.clone();
+
+    let mut issues: BTreeMap<String, usize> = BTreeMap::new();
+    let mut provider_failure: Option<String> = None;
+    let source = snapshot.source.as_str();
+    let lines: Vec<&str> = source.split('\n').collect();
+    let index = LineIndex::build(source);
+
+    let span_for_range = |r: &EvidenceRange| -> ByteSpan {
+        if let (Some(s), Some(e)) = (r.source_byte_start, r.source_byte_end) {
+            ByteSpan { start: s, end: e }
+        } else {
+            let (s, e) = index.byte_span(r.line_range());
+            ByteSpan { start: s, end: e }
+        }
+    };
+
+    let range_for_span = |span: ByteSpan| -> EvidenceRange {
+        let start_line = index.line_at_byte(span.start);
+        let end_line = index.line_at_byte(span.end.saturating_sub(1).max(span.start));
+        let (line_start_b, line_end_b) = index.byte_span(LineRange::new(start_line, end_line));
+        if span.start != line_start_b || span.end != line_end_b {
+            EvidenceRange {
+                start_line,
+                end_line,
+                source_byte_start: Some(span.start),
+                source_byte_end: Some(span.end),
+            }
+        } else {
+            EvidenceRange::whole_lines(LineRange::new(start_line, end_line))
+        }
+    };
+
+    let is_partial_line = |u: &SourceUnit| -> bool {
+        let (ls, le) = index.byte_span(u.range);
+        u.source_byte_start != ls || u.source_byte_end != le
+    };
+
+    let giant_line = lines.iter().any(|l| l.len() > SOURCE_UNIT_BYTES);
+    let inspection = inspect_source(
+        &snapshot.path,
+        source,
+        if giant_line {
+            SOURCE_UNIT_BYTES
+        } else {
+            SOURCE_UNIT_BYTES.max(source.len())
+        },
+    );
+
+    let mut units: Vec<SourceUnit> = inspection
+        .units
+        .iter()
+        .filter(|u| u.name != "imports")
+        .cloned()
+        .collect();
+    if units.is_empty() {
+        units = inspection.units.clone();
+    }
+    if !giant_line && (inspection.fallback_reason.is_some() || units.iter().all(|u| u.partial)) {
+        units = split_text_units(
+            source,
+            &index,
+            LineRange::new(1, index.line_count),
+            "source",
+            2_400,
+            false,
+        );
+    }
+    if !giant_line {
+        let mut split_units = Vec::new();
+        for u in units {
+            let (s, e) = index.byte_span(u.range);
+            if e.saturating_sub(s) <= SOURCE_UNIT_BYTES {
+                split_units.push(u);
+            } else {
+                let mut start = u.range.start_line;
+                while start <= u.range.end_line {
+                    let end = (start + 15).min(u.range.end_line);
+                    let (bs, be) = index.byte_span(LineRange::new(start, end));
+                    split_units.push(SourceUnit {
+                        id: format!("{}:{}:{}", u.name, start, end),
+                        name: u.name.clone(),
+                        range: LineRange::new(start, end),
+                        source_byte_start: bs,
+                        source_byte_end: be,
+                        partial: true,
+                        owner_headers: u.owner_headers.clone(),
+                        class_context: u.class_context,
+                    });
+                    start = end + 1;
+                }
+            }
+        }
+        units = split_units;
+    }
+
+    let prev =
+        previous.filter(|p| p.path == snapshot.path && p.content_hash == snapshot.content_hash);
+    let mut selected: Vec<ByteSpan> = prev
+        .map(|p| p.selected.iter().map(span_for_range).collect())
+        .unwrap_or_default();
+    let mut context_spans: Vec<ByteSpan> = selected.clone();
+    let mut source_decisions: HashMap<(usize, usize), SourceDecision> = HashMap::new();
+    if let Some(p) = prev {
+        for d in &p.source_decisions {
+            let sp = span_for_range(&d.range);
+            source_decisions.insert((sp.start, sp.end), d.clone());
+        }
+    }
+    let mut leads: BTreeMap<(String, usize, usize), ReadingLead> = BTreeMap::new();
+    if let Some(p) = prev {
+        for l in &p.leads {
+            leads.insert((l.name.clone(), l.start_line, l.end_line), l.clone());
+        }
+    }
+
+    let mut groups: Vec<Vec<SourceUnit>> = Vec::new();
+    let mut pending: Vec<SourceUnit> = Vec::new();
+    for u in &units {
+        if !pending.is_empty() {
+            let span_bytes = u.source_byte_end.saturating_sub(pending[0].source_byte_start);
+            if pending.len() >= SOURCE_BATCH_LIMIT || span_bytes > 10_500 {
+                groups.push(std::mem::take(&mut pending));
+            }
+        }
+        pending.push(u.clone());
+    }
+    if !pending.is_empty() {
+        groups.push(pending);
+    }
+
+    // For giant files (>3 declaration groups, e.g. 100 KB test suites), select only the highest
+    // query-term-scoring declaration groups instead of sending 10-16 redundant model calls.
+    let path_lower = snapshot.path.to_ascii_lowercase();
+    let is_test_file = path_lower.contains(".test.")
+        || path_lower.contains(".spec.")
+        || path_lower.contains("/__tests__/");
+    let max_groups = if is_test_file && !query_mentions_tests(query) {
+        MAX_GROUPS_TEST_FILE
+    } else {
+        MAX_GROUPS_CODE_FILE
+    };
+    if groups.len() > max_groups {
+        let terms = extract_weighted_terms(query);
+        let mut ranked: Vec<(usize, f64, Vec<SourceUnit>)> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, grp)| {
+                let start = grp[0].source_byte_start;
+                let end = grp.last().map(|u| u.source_byte_end).unwrap_or(start);
+                let chunk_lower = source
+                    .get(start..end)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut sc = 0.0f64;
+                let mut distinct = 0usize;
+                for qt in &terms {
+                    if chunk_lower.contains(&qt.term) {
+                        sc += qt.weight;
+                        distinct += 1;
+                    }
+                }
+                let total = sc * (1.0 + 0.25 * distinct.saturating_sub(1) as f64);
+                (idx, total, grp)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        ranked.truncate(max_groups);
+        ranked.sort_by_key(|(idx, _, _)| *idx);
+        groups = ranked.into_iter().map(|(_, _, grp)| grp).collect();
+    }
+
+    // Scale whole-file byte cap with `max_state_tokens` so larger-context backends send whole
+    // files in a single pass, while still enforcing estimated token headroom.
+    let whole_file_byte_cap = WHOLE_FILE_CONTEXT_BYTES.max(max_state_tokens.saturating_mul(2));
+    let whole_file_fits =
+        source.len() <= whole_file_byte_cap
+            && estimate_text_tokens(source) <= max_state_tokens.saturating_sub(1_600);
+
+    let build_context = |group: &[SourceUnit], compact: bool| -> String {
+        let pad = if compact { 2 } else { 4 };
+        let first_line = group[0].range.start_line.saturating_sub(pad).max(1);
+        let last_line = (group.last().unwrap().range.end_line + pad).min(lines.len());
+        let has_giant = lines[..lines.len().min(12)]
+            .iter()
+            .chain(lines[first_line - 1..last_line].iter())
+            .any(|l| l.len() > SOURCE_UNIT_BYTES);
+        if compact || group.iter().any(is_partial_line) || has_giant {
+            let mut text = group
+                .iter()
+                .map(|u| {
+                    let slice = &source[u.source_byte_start..u.source_byte_end];
+                    format!(
+                        "Lines {}-{}:\n{}",
+                        u.range.start_line, u.range.end_line, slice
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if compact && text.len() > 5_000 {
+                let mut cut = 5_000;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            text
+        } else if whole_file_fits {
+            source.to_string()
+        } else {
+            let open_end = lines.len().min(12);
+            let opening = lines[..open_end].join("\n");
+            let window = lines[first_line - 1..last_line].join("\n");
+            format!(
+                "Opening (lines 1-{open_end}):\n{opening}\n\nLines {first_line}-{last_line}:\n{window}"
+            )
+        }
+    };
+
+    let stage = if selected_evidence.is_some() {
+        "select_followup"
+    } else {
+        "select"
+    };
+
+    let mut queue: Vec<(Vec<SourceUnit>, bool)> =
+        groups.into_iter().rev().map(|g| (g, false)).collect();
+    let mut evaluated_groups = 0usize;
+    let mut invalidated = false;
+
+    while let Some((group, compact)) = queue.pop() {
+        let decls: Vec<DeclSummary> = group
+            .iter()
+            .map(|u| DeclSummary {
+                name: u.name.clone(),
+                start_line: u.range.start_line,
+                end_line: u.range.end_line,
+            })
+            .collect();
+        let ctx = build_context(&group, compact);
+        let donors_for_req = if compact { None } else { selected_evidence };
+        let req = build_declaration_request(
+            &model,
+            prompt_mode,
+            query,
+            &snapshot.path,
+            &ctx,
+            &decls,
+            donors_for_req,
+        );
+
+        let (state_toks, max_br_toks, total_toks) = estimate_request_tokens(&req);
+        if (state_toks > max_state_tokens
+            || state_toks + max_br_toks > max_state_tokens + max_branch_tokens
+            || total_toks > max_state_tokens + max_branch_tokens.saturating_mul(2))
+            && group.len() > 1
+        {
+            let mid = group.len().div_ceil(2);
+            queue.push((group[mid..].to_vec(), compact));
+            queue.push((group[..mid].to_vec(), compact));
+            continue;
+        }
+
+        let req = if state_toks > max_state_tokens && !compact {
+            let shrunk = build_context(&group, true);
+            build_declaration_request(
+                &model,
+                prompt_mode,
+                query,
+                &snapshot.path,
+                &shrunk,
+                &decls,
+                None,
+            )
+        } else {
+            req
+        };
+
+        let has_ref = req.questions.contains_key("ref0");
+        match evaluator
+            .evaluate_scores(
+                &req,
+                EvalMeta {
+                    stage,
+                    navigation: false,
+                },
+                &check_fresh,
+            )
+            .await
+        {
+            Ok(scores) => {
+                evaluated_groups += 1;
+                for (i, unit) in group.iter().enumerate() {
+                    let base = match prompt_mode {
+                        PromptMode::Noul => {
+                            let rel = scores.get(&format!("rel{i}")).copied().unwrap_or(0.0);
+                            let scope = scores.get(&format!("scope{i}")).copied().unwrap_or(0.0);
+                            rel.min(scope)
+                        }
+                        PromptMode::ScoreChoice => {
+                            scores.get(&format!("s{i}")).copied().unwrap_or(0.0)
+                        }
+                    };
+                    let ref_s = if has_ref {
+                        scores.get(&format!("ref{i}")).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let combined = base.max(ref_s);
+                    let span = ByteSpan {
+                        start: unit.source_byte_start,
+                        end: unit.source_byte_end,
+                    };
+                    source_decisions.insert(
+                        (span.start, span.end),
+                        SourceDecision {
+                            range: range_for_span(span),
+                            score: combined,
+                        },
+                    );
+                    if has_ref && combined <= thresholds.admit {
+                        selected = selected
+                            .into_iter()
+                            .flat_map(|s| {
+                                if s.end <= span.start || s.start >= span.end {
+                                    vec![s]
+                                } else {
+                                    let mut parts = Vec::new();
+                                    if s.start < span.start {
+                                        parts.push(ByteSpan {
+                                            start: s.start,
+                                            end: span.start,
+                                        });
+                                    }
+                                    if s.end > span.end {
+                                        parts.push(ByteSpan {
+                                            start: span.end,
+                                            end: s.end,
+                                        });
+                                    }
+                                    parts
+                                }
+                            })
+                            .collect();
+                    }
+                    if combined > thresholds.admit {
+                        selected.push(span);
+                        context_spans.push(span);
+                    }
+                    if combined > thresholds.lead && !unit.class_context {
+                        let r = range_for_span(span);
+                        leads.insert(
+                            (unit.name.clone(), r.start_line, r.end_line),
+                            ReadingLead {
+                                name: unit.name.clone(),
+                                start_line: r.start_line,
+                                end_line: r.end_line,
+                                source_byte_start: r.source_byte_start,
+                                source_byte_end: r.source_byte_end,
+                                score: combined,
+                            },
+                        );
+                    }
+                }
+            }
+            Err(EvalError::SourceInvalid) => {
+                invalidated = true;
+                selected.clear();
+                context_spans.clear();
+                leads.clear();
+                *issues.entry("changed".into()).or_insert(0) += 1;
+                break;
+            }
+            Err(err) if err.is_split_eligible() && group.len() > 1 => {
+                let mid = group.len().div_ceil(2);
+                queue.push((group[mid..].to_vec(), compact));
+                queue.push((group[..mid].to_vec(), compact));
+            }
+            Err(EvalError::PayloadTooLarge { .. }) if !compact => {
+                queue.push((group, true));
+            }
+            Err(err) => {
+                let kind = err.kind_str().to_string();
+                if matches!(
+                    err,
+                    EvalError::Provider { .. } | EvalError::PayloadTooLarge { .. }
+                ) && provider_failure.is_none()
+                {
+                    provider_failure = Some(err.to_string());
+                }
+                *issues.entry(kind).or_insert(0) += 1;
+                if err.is_terminal() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let chosen = merge_spans(selected);
+    let non_blank_prefix = build_non_blank_prefix(&lines);
+
+    let build_excerpts = |spans: &[ByteSpan]| -> Vec<Excerpt> {
+        let mut whole_ranges: Vec<LineRange> = Vec::new();
+        let mut partial_spans: Vec<ByteSpan> = Vec::new();
+        for &sp in spans {
+            let r = range_for_span(sp);
+            if r.is_partial() {
+                partial_spans.push(sp);
+            } else {
+                whole_ranges.push(r.line_range());
+            }
+        }
+        for u in &inspection.units {
+            if spans
+                .iter()
+                .any(|sp| sp.start < u.source_byte_end && sp.end > u.source_byte_start)
+            {
+                for &hdr in &u.owner_headers {
+                    let (hs, he) = index.byte_span(hdr);
+                    if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
+                        whole_ranges.push(hdr);
+                    }
+                }
+            }
+        }
+
+        let mut expanded_spans = partial_spans;
+        for r in whole_ranges {
+            let mut win = LineRange::new(
+                r.start_line.saturating_sub(3).max(1),
+                (r.end_line + 3).min(lines.len()),
+            );
+            absorb_comments(&mut win, &inspection.comments, &non_blank_prefix);
+            let (ws, we) = index.byte_span(win);
+            expanded_spans.push(ByteSpan { start: ws, end: we });
+        }
+
+        merge_spans(expanded_spans)
+            .into_iter()
+            .map(|sp| {
+                let r = range_for_span(sp);
+                let partial = r.is_partial();
+                let text = if partial {
+                    source[sp.start..sp.end].to_string()
+                } else {
+                    lines[r.start_line - 1..r.end_line].join("\n")
+                };
+                Excerpt {
+                    start_line: r.start_line,
+                    end_line: r.end_line,
+                    source: text,
+                    source_byte_start: r.source_byte_start,
+                    source_byte_end: r.source_byte_end,
+                    partial,
+                }
+            })
+            .collect()
+    };
+
+    let display_threshold = match prompt_mode {
+        PromptMode::Noul => thresholds.source_display,
+        PromptMode::ScoreChoice => thresholds.source_display.min(0.62),
+    };
+
+    let displayed_spans: Vec<ByteSpan> = {
+        let high: Vec<ByteSpan> = source_decisions
+            .values()
+            .filter(|d| d.score > display_threshold)
+            .map(|d| span_for_range(&d.range))
+            .flat_map(|sp| {
+                chosen.iter().filter_map(move |sel| {
+                    let s = sp.start.max(sel.start);
+                    let e = sp.end.min(sel.end);
+                    (s < e).then_some(ByteSpan { start: s, end: e })
+                })
+            })
+            .collect();
+        merge_spans(high)
+    };
+
+    let presentation_excerpts = build_excerpts(&displayed_spans);
+    let selected_presentation_excerpts = build_excerpts(&chosen);
+    let all_excerpts = build_excerpts(&merge_spans(context_spans));
+
+    let file = FileEvidence {
+        path: snapshot.path.clone(),
+        content_hash: snapshot.content_hash.clone(),
+        score: file_score,
+        priority: prev.and_then(|p| p.priority),
+        roles: prev.map(|p| p.roles.clone()).unwrap_or_default(),
+        selected: chosen.iter().copied().map(range_for_span).collect(),
+        excerpts: presentation_excerpts,
+        all_excerpts,
+        selected_presentation_excerpts,
+        source_decisions: source_decisions.into_values().collect(),
+        leads: leads.into_values().collect(),
+        source_omitted: invalidated,
+    };
+
+    SelectionOutcome {
+        file,
+        declarations: units.iter().map(|u| (u.name.clone(), u.range)).collect(),
+        groups: evaluated_groups.max(1),
+        issues: issues
+            .into_iter()
+            .map(|(kind, count)| IssueCount { kind, count })
+            .collect(),
+        provider_failure,
+    }
+}
+
+fn build_non_blank_prefix(lines: &[&str]) -> Vec<usize> {
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0);
+    for line in lines {
+        let prev = *prefix.last().unwrap();
+        prefix.push(prev + usize::from(!line.trim().is_empty()));
+    }
+    prefix
+}
+
+fn blank_between(prefix: &[usize], first: usize, last: usize) -> bool {
+    if last < first {
+        return true;
+    }
+    let hi = last.min(prefix.len() - 1);
+    let lo = first.saturating_sub(1).min(prefix.len() - 1);
+    prefix[hi] == prefix[lo]
+}
+
+fn absorb_comments(win: &mut LineRange, comments: &[LineRange], non_blank_prefix: &[usize]) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for c in comments {
+            let touches = win.overlaps(c)
+                || (c.end_line < win.start_line
+                    && blank_between(non_blank_prefix, c.end_line + 1, win.start_line - 1))
+                || (c.start_line > win.end_line
+                    && blank_between(non_blank_prefix, win.end_line + 1, c.start_line - 1));
+            if touches {
+                let s = win.start_line.min(c.start_line);
+                let e = win.end_line.max(c.end_line);
+                if s != win.start_line || e != win.end_line {
+                    win.start_line = s;
+                    win.end_line = e;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
