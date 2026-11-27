@@ -649,6 +649,72 @@ where
                     }
                 }
             }
+            // 1c. Promote 1-hop imported topic-stem modules (e.g. fs.rs -> `use crate::secrets`
+            // for a query mentioning "secret") even when they were already seen in Seed 1 below
+            // the admit floor, so directly imported domain modules are never silently dropped.
+            if !stop && !candidates.is_empty() {
+                let mut top_sources: Vec<(String, String)> = Vec::new();
+                for c in candidates.values().filter(|c| c.score >= thresholds.admit) {
+                    if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&c.path, true) {
+                        top_sources.push((snap.path.clone(), (*snap.source).clone()));
+                    }
+                }
+                let q_terms = extract_weighted_terms(&options.query);
+                let mut promoted_paths: Vec<String> = Vec::new();
+                for (src_path, src_text) in &top_sources {
+                    for imp in crate::hybrid::resolve_local_imports(
+                        src_path,
+                        src_text,
+                        &plan.all_eligible_paths,
+                    ) {
+                        if candidates.contains_key(&imp) {
+                            continue;
+                        }
+                        let stem = Path::new(&imp)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        if stem.len() < 4 {
+                            continue;
+                        }
+                        let sp = if stem.is_ascii() && stem.len() >= 5 {
+                            &stem[..5]
+                        } else {
+                            stem.as_str()
+                        };
+                        let matches_topic = q_terms.iter().any(|qt| {
+                            qt.term.len() >= 4
+                                && (stem.contains(&qt.term)
+                                    || qt.term.contains(&stem)
+                                    || (qt.term.is_ascii()
+                                        && qt.term.len() >= 5
+                                        && sp.len() >= 5
+                                        && qt.term.starts_with(sp)))
+                        });
+                        if matches_topic {
+                            promoted_paths.push(imp);
+                        }
+                    }
+                }
+                promoted_paths.sort();
+                promoted_paths.dedup();
+                for imp in promoted_paths.into_iter().take(4) {
+                    if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
+                        let preview = build_nav_file_preview(&snap, &options.query);
+                        previews.insert(imp.clone(), preview);
+                        candidates.insert(
+                            imp.clone(),
+                            Candidate {
+                                path: imp,
+                                content_hash: snap.content_hash,
+                                score: (thresholds.admit + 0.22).min(0.82),
+                                lexical_score: 1.0,
+                            },
+                        );
+                    }
+                }
+            }
         }
         RetrievalStrategy::Hierarchical => {
             let mut dir_seeds: Vec<String> = vec![String::new()];
@@ -1687,7 +1753,12 @@ where
             let mut local_leads: Vec<crate::types::ReadingLead> = insp
                 .units
                 .into_iter()
-                .filter(|u| !u.class_context && u.name != "source" && u.name != "imports")
+                .filter(|u| {
+                    !u.class_context
+                        && u.name != "source"
+                        && u.name != "imports"
+                        && !u.name.ends_with(".imports")
+                })
                 .map(|u| {
                     let u_lower = u.name.to_lowercase();
                     let bonus: f64 = query_terms
@@ -1717,7 +1788,7 @@ where
                         end_line: u.range.end_line,
                         source_byte_start: u.partial.then_some(u.source_byte_start),
                         source_byte_end: u.partial.then_some(u.source_byte_end),
-                        score: (fe.score * 0.7 + bonus + const_pen).clamp(0.05, 0.99),
+                        score: round4((fe.score * 0.7 + bonus + const_pen).clamp(0.05, 0.99)),
                     }
                 })
                 .collect();
@@ -1730,7 +1801,43 @@ where
             local_leads.truncate(12);
             fe.leads = local_leads;
         }
+        fe.leads.retain(|l| l.name != "imports" && !l.name.ends_with(".imports"));
         fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
+        fe.score = round4(fe.score);
+        fe.priority = fe.priority.map(round4);
+        for l in &mut fe.leads {
+            l.score = round4(l.score);
+        }
+    }
+
+    // If an interrupted/timed-out run finished discovery with zero excerpts, attach compact
+    // zero-cost Tree-sitter excerpts around the top matched symbol of the top 3 files so
+    // bounded `--timeout` results still give immediate readable code.
+    let had_any_excerpts = final_files.iter().any(|f| !f.excerpts.is_empty());
+    if !had_any_excerpts && (cancelled.load(Ordering::Relaxed) || issues.contains_key("request-limit")) {
+        for fe in final_files.iter_mut().take(3) {
+            if let Some(top_lead) = fe.leads.first().cloned()
+                && let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path)
+            {
+                let file_lines: Vec<&str> = snap.source.split('\n').collect();
+                if file_lines.is_empty() {
+                    continue;
+                }
+                let s = top_lead.start_line.clamp(1, file_lines.len());
+                let e = top_lead.end_line.min(s + 39).clamp(s, file_lines.len());
+                let snippet = file_lines[s - 1..e].join("\n");
+                if !snippet.trim().is_empty() {
+                    fe.excerpts.push(crate::types::Excerpt {
+                        start_line: s,
+                        end_line: e,
+                        source: snippet,
+                        source_byte_start: None,
+                        source_byte_end: None,
+                        partial: e < top_lead.end_line,
+                    });
+                }
+            }
+        }
     }
 
     // Always surface up to 12 remaining qualified admitted paths (sorted by score desc) so the
@@ -1772,6 +1879,14 @@ where
         RetrievalStatus::Complete
     };
 
+    let hint = if issue_list.iter().any(|i| i.kind == "request-limit") {
+        Some("Search stopped at --max-requests; raise --max-requests for fuller coverage.".into())
+    } else if issue_list.iter().any(|i| i.kind == "timeout") {
+        Some("Search reached --timeout; increase --timeout for fuller coverage.".into())
+    } else {
+        None
+    };
+
     Ok(RetrievalResult {
         schema_version: 1,
         root: repo.root().display().to_string(),
@@ -1783,6 +1898,7 @@ where
         repository_context: repo_ctx,
         issues: issue_list,
         warnings: metrics.cache_issues,
+        hint,
         provider_failure,
         counts: SearchCounts {
             requests: metrics.requests,
@@ -1794,6 +1910,10 @@ where
             server_ms: metrics.server_ms,
         },
     })
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
 }
 
 fn shrink_nav_item(item: &mut NavigationItem, max_bytes: usize) {

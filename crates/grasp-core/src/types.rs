@@ -148,6 +148,8 @@ pub struct RetrievalResult {
     pub repository_context: RepositoryContext,
     pub issues: Vec<IssueCount>,
     pub warnings: Vec<IssueCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failure: Option<String>,
     pub counts: SearchCounts,

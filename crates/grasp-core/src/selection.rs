@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const SOURCE_UNIT_BYTES: usize = 12_000;
 pub const WHOLE_FILE_CONTEXT_BYTES: usize = 12_000;
 pub const SOURCE_BATCH_LIMIT: usize = 24;
-const MAX_GROUPS_CODE_FILE: usize = 4;
+const MAX_GROUPS_CODE_FILE: usize = 5;
 const MAX_GROUPS_TEST_FILE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,15 +285,29 @@ where
                         }
                     }
                 }
-                // Favor executable logic groups (functions/methods) over pure struct/enum/const
-                // definitions so core handlers beat clap/config boilerplate.
-                let has_fn = chunk.contains("fn ")
-                    || chunk.contains("function ")
-                    || chunk.contains("async ")
-                    || chunk.contains("def ")
-                    || chunk.contains("func ")
-                    || chunk.contains("=>");
-                let kind_mult = if has_fn { 1.0 } else { 0.55 };
+                // Favor substantive executable logic groups over pure type/enum/const/Default
+                // definitions so core handlers (`resolve_profile`, `post_json`) beat boilerplate.
+                let has_substantive_fn = grp.iter().any(|u| {
+                    let n = u.name.as_str();
+                    let is_trivial = n.ends_with(".default")
+                        || n.ends_with(".as_str")
+                        || n.ends_with(".kind_str")
+                        || n.ends_with(".parse")
+                        || u.range.end_line.saturating_sub(u.range.start_line) < 4;
+                    if is_trivial {
+                        return false;
+                    }
+                    let u_src = source
+                        .get(u.source_byte_start..u.source_byte_end)
+                        .unwrap_or("");
+                    u_src.contains("fn ")
+                        || u_src.contains("function ")
+                        || u_src.contains("async ")
+                        || u_src.contains("def ")
+                        || u_src.contains("func ")
+                        || u_src.contains("=>")
+                });
+                let kind_mult = if has_substantive_fn { 1.0 } else { 0.45 };
                 GroupScore {
                     matched,
                     sym_bonus: sym_name_bonus,
@@ -622,10 +636,10 @@ where
             expanded_spans.push(ByteSpan { start: ws, end: we });
         }
 
-        // Merge overlapping/adjacent spans, but avoid fusing two distinct blocks into a single
-        // mega-block > 65 lines so sibling functions (e.g. build_auth_headers + redact_text)
-        // stay separate and never get elided out of each other's middle!
-        let bounded_spans = merge_spans_bounded(expanded_spans, &index, 65);
+        // Merge strictly overlapping spans, and only merge adjacent spans when the combined
+        // block stays compact (<= 55 lines) so separate methods like `charge_logical_request`
+        // and `post_json` never fuse into one giant block whose interior gets elided.
+        let bounded_spans = merge_spans_bounded(expanded_spans, &index, 55);
         bounded_spans
             .into_iter()
             .filter_map(|sp| {
@@ -732,7 +746,10 @@ fn merge_spans_bounded(
                 last.end = last.end.max(sp.end);
                 continue;
             }
-            if sp.start == last.end {
+            let gap_lines = index
+                .line_at_byte(sp.start)
+                .saturating_sub(index.line_at_byte(last.end.saturating_sub(1).max(last.start)));
+            if gap_lines <= 1 {
                 let start_l = index.line_at_byte(last.start);
                 let end_l = index.line_at_byte(sp.end.saturating_sub(1).max(last.start));
                 if end_l.saturating_sub(start_l) < max_merged_lines {

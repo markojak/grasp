@@ -5,6 +5,9 @@ use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatu
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
+const HIGH_SCORE_EXCERPT_LINES: usize = 155;
+const BOILERPLATE_EXCERPT_LINES: usize = 28;
+const MIN_OMITTED_LINES: usize = 8;
 const SIGNATURE_HEAD_LINES: usize = 16;
 
 fn term_stem(term: &str) -> &str {
@@ -27,6 +30,13 @@ fn line_matches_term(line_lower: &str, qt: &QueryTerm) -> bool {
 }
 
 fn looks_like_boilerplate_block(src: &str) -> bool {
+    let trimmed = src.trim();
+    if trimmed.contains("fn default(")
+        || trimmed.contains("fn as_str(")
+        || trimmed.contains("cliclack::")
+    {
+        return true;
+    }
     let has_fn = src.contains("fn ")
         || src.contains("function ")
         || src.contains("async ")
@@ -44,10 +54,11 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
         || src.contains("const ")
 }
 
-/// Cap oversized excerpts to ~72 lines using query- and symbol-aware windowing:
-/// preserves the opening signature + selects the highest query-matching interior window
-/// (matching both exact terms and 5-char stems like `retry`/`retries`, `redact`/`redaction`)
-/// so critical logic like retry branches, redaction bodies, and env resolution survive elision.
+/// Cap oversized excerpts using relevance- and query-aware line limits:
+/// - High-scoring (`>= 0.90`) non-boilerplate functions keep up to 155 lines uncut so full
+///   control flow (e.g. HTTP retry/backoff/429/5xx loops) stays completely intact.
+/// - Boilerplate blocks (`Default`, `cliclack` wizard prompts, `struct`/`enum` defs) cap at 28 lines.
+/// - Never elides fewer than 8 lines (avoids slicing 2 lines out of a tiny helper).
 fn cap_excerpt_lines(
     path: &str,
     start_line: usize,
@@ -58,7 +69,20 @@ fn cap_excerpt_lines(
 ) -> String {
     let raw_lines: Vec<&str> = source.split('\n').collect();
     let total = raw_lines.len();
-    if total <= MAX_RENDERED_EXCERPT_LINES {
+    let is_bp = looks_like_boilerplate_block(source);
+    let max_lead_score = leads
+        .iter()
+        .filter(|l| l.start_line <= end_line && l.end_line >= start_line)
+        .map(|l| l.score)
+        .fold(0.0f64, f64::max);
+    let line_limit = if is_bp {
+        BOILERPLATE_EXCERPT_LINES
+    } else if max_lead_score >= 0.90 {
+        HIGH_SCORE_EXCERPT_LINES
+    } else {
+        MAX_RENDERED_EXCERPT_LINES
+    };
+    if total <= line_limit + MIN_OMITTED_LINES {
         return source.to_string();
     }
 
@@ -79,9 +103,9 @@ fn cap_excerpt_lines(
         .collect();
 
     // 2. Preserve the opening signature + pick the highest query-matching interior window.
-    let head_lines = SIGNATURE_HEAD_LINES.min(total);
-    let body_budget = MAX_RENDERED_EXCERPT_LINES.saturating_sub(head_lines);
-    if total > head_lines + body_budget + 4 && !query_terms.is_empty() {
+    let head_lines = SIGNATURE_HEAD_LINES.min(line_limit / 2).min(total);
+    let body_budget = line_limit.saturating_sub(head_lines);
+    if total > head_lines + body_budget + MIN_OMITTED_LINES && !query_terms.is_empty() {
         let mut best_start = head_lines;
         let mut best_score = 0.0f64;
         for cand_start in head_lines..=(total.saturating_sub(body_budget)) {
@@ -109,25 +133,36 @@ fn cap_excerpt_lines(
         }
         if best_score > 0.0 {
             let best_end = (best_start + body_budget).min(total);
-            let mut out: Vec<String> = Vec::with_capacity(MAX_RENDERED_EXCERPT_LINES + 2);
+            // Snap tiny gaps (< MIN_OMITTED_LINES) so we never emit a silly "2 lines omitted" marker.
+            let snapped_start = if best_start.saturating_sub(head_lines) < MIN_OMITTED_LINES {
+                head_lines
+            } else {
+                best_start
+            };
+            let snapped_end = if total.saturating_sub(best_end) < MIN_OMITTED_LINES {
+                total
+            } else {
+                best_end
+            };
+            let mut out: Vec<String> = Vec::with_capacity(line_limit + 2);
             for line in &raw_lines[..head_lines] {
                 out.push((*line).to_string());
             }
-            if best_start > head_lines {
-                let om = best_start - head_lines;
+            if snapped_start > head_lines {
+                let om = snapped_start - head_lines;
                 let om_s = start_line + head_lines;
-                let om_e = start_line + best_start - 1;
+                let om_e = start_line + snapped_start - 1;
                 out.push(format!(
                     "... ({om} lines omitted: lines {om_s}-{om_e}; read {} for full block)",
                     quote(path)
                 ));
             }
-            for line in &raw_lines[best_start..best_end] {
+            for line in &raw_lines[snapped_start..snapped_end] {
                 out.push((*line).to_string());
             }
-            if best_end < total {
-                let om = total - best_end;
-                let om_s = start_line + best_end;
+            if snapped_end < total {
+                let om = total - snapped_end;
+                let om_s = start_line + snapped_end;
                 out.push(format!(
                     "... ({om} lines omitted: lines {om_s}-{end_line}; read {} for remaining lines)",
                     quote(path)
@@ -152,34 +187,42 @@ fn cap_excerpt_lines(
         let rel_anchor = lead.start_line.saturating_sub(start_line);
         if rel_anchor >= 20 && rel_anchor < total {
             let win_start = rel_anchor.saturating_sub(3);
-            let win_end = (win_start + MAX_RENDERED_EXCERPT_LINES).min(total);
-            let mut out: Vec<String> = Vec::with_capacity(MAX_RENDERED_EXCERPT_LINES + 2);
-            if win_start > 0 {
+            let win_end = (win_start + line_limit).min(total);
+            let mut out: Vec<String> = Vec::with_capacity(line_limit + 2);
+            if win_start >= MIN_OMITTED_LINES {
                 let om_end = start_line + win_start - 1;
                 out.push(format!(
                     "... ({win_start} lines omitted: lines {start_line}-{om_end}; read {} for earlier lines)",
                     quote(path)
                 ));
+                for line in &raw_lines[win_start..win_end] {
+                    out.push((*line).to_string());
+                }
+            } else {
+                for line in &raw_lines[..win_end] {
+                    out.push((*line).to_string());
+                }
             }
-            for line in &raw_lines[win_start..win_end] {
-                out.push((*line).to_string());
-            }
-            if win_end < total {
+            if total.saturating_sub(win_end) >= MIN_OMITTED_LINES {
                 let om = total - win_end;
                 let om_start = start_line + win_end;
                 out.push(format!(
                     "... ({om} lines omitted: lines {om_start}-{end_line}; read {} for remaining lines)",
                     quote(path)
                 ));
+            } else {
+                for line in &raw_lines[win_end..total] {
+                    out.push((*line).to_string());
+                }
             }
             return out.join("\n");
         }
     }
 
-    let head_end = 55usize.min(total);
-    let tail_start = total.saturating_sub(15).max(head_end);
+    let head_end = ((line_limit * 3) / 4).min(total);
+    let tail_start = total.saturating_sub(line_limit / 4).max(head_end);
     let omitted = tail_start.saturating_sub(head_end);
-    if omitted < 5 {
+    if omitted < MIN_OMITTED_LINES {
         return source.to_string();
     }
     let omitted_start_line = start_line + head_end;
@@ -817,6 +860,7 @@ mod tests {
             },
             issues: vec![],
             warnings: vec![],
+            hint: None,
             provider_failure: None,
             counts: SearchCounts::default(),
         };
@@ -829,8 +873,8 @@ mod tests {
 
         // Verify symbol-centered elision keeps a middle high-scoring function intact.
         let mut big_lines = Vec::new();
-        for i in 1..=140 {
-            if i == 75 {
+        for i in 1..=200 {
+            if i == 110 {
                 big_lines.push("pub fn target_redact_secret() { /* critical */ }".to_string());
             } else {
                 big_lines.push(format!("// padding line {i}"));
@@ -839,15 +883,15 @@ mod tests {
         let centered = cap_excerpt_lines(
             "src/client.rs",
             1,
-            140,
+            200,
             &big_lines.join("\n"),
             &[ReadingLead {
                 name: "target_redact_secret".into(),
-                start_line: 75,
-                end_line: 80,
+                start_line: 110,
+                end_line: 115,
                 source_byte_start: None,
                 source_byte_end: None,
-                score: 0.98,
+                score: 0.85,
             }],
             &extract_weighted_terms("Where is target_redact_secret implemented?"),
         );

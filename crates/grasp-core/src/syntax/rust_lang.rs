@@ -105,6 +105,12 @@ fn visit(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| node.kind().to_string());
 
+        if node.kind() == "mod_item" && node.child_by_field_name("body").is_none() {
+            // Skip external module declarations (`mod auth;`, `pub mod go;`) as declaration leads.
+            idx += 1;
+            continue;
+        }
+
         let is_container = matches!(
             node.kind(),
             "impl_item" | "trait_item" | "mod_item" | "foreign_mod_item"

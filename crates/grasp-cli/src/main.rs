@@ -712,15 +712,23 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             kind: "timeout".to_string(),
             count: 1,
         });
+        result.hint = Some("Search reached --timeout; increase --timeout for fuller coverage.".into());
     }
     if heartbeat_emitted.load(Ordering::Relaxed) {
         let secs = result.counts.wall_ms as f64 / 1000.0;
+        let incomplete_reason = if was_timed_out {
+            Some("timeout")
+        } else if result.status == RetrievalStatus::Incomplete {
+            result.issues.first().map(|i| i.kind.as_str()).or(Some("incomplete"))
+        } else {
+            None
+        };
         if heartbeat_as_json {
             let _ = writeln!(
                 std::io::stderr(),
                 "{}",
                 serde_json::json!({
-                    "event": if was_timed_out { "timeout" } else { "done" },
+                    "event": if was_timed_out { "timeout" } else if incomplete_reason.is_some() { "incomplete" } else { "done" },
                     "status": result.status,
                     "files": result.files.len(),
                     "elapsed_s": (secs * 10.0).round() / 10.0,
@@ -729,10 +737,10 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     "input_tokens": result.counts.input_tokens,
                 })
             );
-        } else if was_timed_out {
+        } else if let Some(reason) = incomplete_reason {
             let _ = writeln!(
                 std::io::stderr(),
-                "grasp: timed out after {:.1}s (partial results: {} files, {} model calls).",
+                "grasp: incomplete ({reason}) after {:.1}s (partial results: {} files, {} model calls).",
                 secs,
                 result.files.len(),
                 result.counts.requests,
