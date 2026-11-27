@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 28_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -46,6 +46,7 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
         || trimmed.contains("fn from(")
         || trimmed.contains("fn new(")
         || trimmed.contains("cliclack::")
+        || trimmed.contains("#[arg(")
     {
         return true;
     }
@@ -58,9 +59,20 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
     if has_fn {
         return false;
     }
+    // Compact (<= 30 line) public domain structs/interfaces/types (e.g. CachedEntry,
+    // CacheNamespace, TraceEntry, GateConfig) carry critical schema facts; only treat
+    // oversized (> 30 line) type/const/enum blocks as boilerplate.
+    let line_cnt = trimmed.lines().count();
+    let is_compact_pub_schema = line_cnt <= 30
+        && (trimmed.contains("pub struct ")
+            || trimmed.contains("pub enum ")
+            || trimmed.contains("export interface ")
+            || trimmed.contains("export type "));
+    if is_compact_pub_schema {
+        return false;
+    }
     src.contains("struct ")
         || src.contains("enum ")
-        || src.contains("#[arg(")
         || src.contains("interface ")
         || src.contains("type ")
         || src.contains("const ")

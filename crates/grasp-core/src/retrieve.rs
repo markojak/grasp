@@ -767,6 +767,7 @@ where
                     .filter(|c| c.score >= thresholds.admit)
                     .map(|c| c.path.clone())
                     .collect();
+                let mut orchestrator_promoted: HashSet<String> = HashSet::new();
                 if admitted_set.len() >= 2 {
                     let asks_tests_orch = query_mentions_tests(&options.query);
                     let empty_scored: HashSet<String> = HashSet::new();
@@ -819,6 +820,7 @@ where
                             .then_with(|| a.2.cmp(&b.2))
                     });
                     for (_, _, caller) in orch_hits.into_iter().take(3) {
+                        orchestrator_promoted.insert(caller.clone());
                         if !topic_promoted.contains(&caller) {
                             topic_promoted.push(caller);
                         }
@@ -830,12 +832,17 @@ where
                     if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
                         let preview = build_nav_file_preview(&snap, &options.query);
                         previews.insert(imp.clone(), preview);
+                        let synth_score = if orchestrator_promoted.contains(&imp) {
+                            (thresholds.admit + 0.36).min(0.88)
+                        } else {
+                            (thresholds.admit + 0.24).min(0.82)
+                        };
                         candidates.insert(
                             imp.clone(),
                             Candidate {
                                 path: imp,
                                 content_hash: snap.content_hash,
-                                score: (thresholds.admit + 0.22).min(0.82),
+                                score: synth_score,
                                 lexical_score: 1.0,
                             },
                         );
@@ -1951,10 +1958,15 @@ where
             || lower_path.contains("/tests/");
         if !is_test_path
             && !fe.roles.is_empty()
-            && fe.roles.iter().all(|r| r == "test")
             && classify_file(&fe.path, None) == FileType::Code
         {
-            fe.roles = vec!["implementation".to_string()];
+            if !asks_tests_final && fe.roles.iter().any(|r| r == "implementation") {
+                // Production files whose inline `#[cfg(test)]` modules are intentionally excluded
+                // on non-test queries should not advertise a misleading `test` role.
+                fe.roles.retain(|r| r != "test");
+            } else if fe.roles.iter().all(|r| r == "test") {
+                fe.roles = vec!["implementation".to_string()];
+            }
         }
         if fe.roles.is_empty() {
             let fallback_role = if is_test_path {
