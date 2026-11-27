@@ -314,6 +314,11 @@ where
                     if is_trivial {
                         return false;
                     }
+                    // Split chunks (`u.partial`) of a large function (e.g. `run`, `streamChat`)
+                    // do not repeat the opening `fn`/`function` keyword in chunks 1..N.
+                    if u.partial {
+                        return true;
+                    }
                     let u_src = source
                         .get(u.source_byte_start..u.source_byte_end)
                         .unwrap_or("");

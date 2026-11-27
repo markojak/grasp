@@ -2441,14 +2441,13 @@ fn promote_intra_file_call_graph(
         }
     }
 
-    // Pass A2: promote up to 2 compact (<= 22-line) domain schema types (`pub struct`,
-    // `export interface`, `export type`) directly referenced in kept function signatures/bodies
-    // (e.g. `CacheNamespace`, `CachedEntry`, `TraceEntry`, `GateConfig`).
-    let mut schema_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+    // Pass A2: promote (or boost lead priority of) up to 3 compact (<= 24-line) domain schema
+    // types (`pub struct`, `export interface`, `export type`) directly referenced in kept
+    // function signatures/bodies so key contracts (e.g. `CacheNamespace`, `CachedEntry`, `TraceEntry`)
+    // never lose their render budget slot to lower-value maintenance helpers.
+    let mut schema_hits: Vec<(String, usize, usize, usize, bool)> = Vec::new();
     for (name, &(s, e)) in &decls {
-        if overlaps_existing(&fe.excerpts, s, e)
-            || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
-        {
+        if promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s)) {
             continue;
         }
         let span_lines = e.saturating_sub(s) + 1;
@@ -2470,12 +2469,28 @@ fn promote_intra_file_call_graph(
         }
         let refs = active_text.matches(sn.as_str()).count();
         if refs > 0 {
-            schema_hits.push((name.clone(), s, e, refs));
+            let already_ex = overlaps_existing(&fe.excerpts, s, e);
+            schema_hits.push((name.clone(), s, e, refs, already_ex));
         }
     }
     schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-    for (name, s, e, _) in schema_hits.into_iter().take(3) {
-        promoted.push((name, s, e, 0.91));
+    for (name, s, e, _, already_ex) in schema_hits.into_iter().take(3) {
+        if already_ex {
+            if let Some(existing) = fe.leads.iter_mut().find(|l| l.name == name) {
+                existing.score = existing.score.max(0.92);
+            } else {
+                fe.leads.push(crate::types::ReadingLead {
+                    name,
+                    start_line: s,
+                    end_line: e,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    score: 0.92,
+                });
+            }
+        } else {
+            promoted.push((name, s, e, 0.92));
+        }
     }
 
     // Pass B: promote same-file callers of selected symbols AND functions calling exported
