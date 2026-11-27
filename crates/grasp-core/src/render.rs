@@ -445,8 +445,10 @@ pub fn render_result_text(
             let bytes = blocks[bi].1.len();
             let src_ref = blocks[bi].1.as_str();
             let line_cnt = src_ref.lines().count();
-            // Skip tiny 1-2 line unclosed headers (`impl Foo {`) or signature stubs with no body.
+            // Skip tiny 1-2 line unclosed headers (`impl Foo {`) or bodiless signature stubs,
+            // while preserving 1-2 line value definitions (`const X = ...;`).
             let is_stub = line_cnt <= 2
+                && !src_ref.contains('=')
                 && ((!src_ref.contains('{') && !src_ref.contains("=>"))
                     || (src_ref.contains('{') && !src_ref.contains('}')));
             if is_stub && blocks.len() > 1 {
@@ -479,6 +481,7 @@ pub fn render_result_text(
             for (bi, (_, src)) in blocks.iter().enumerate() {
                 let line_cnt = src.lines().count();
                 let is_stub = line_cnt <= 2
+                    && !src.contains('=')
                     && ((!src.contains('{') && !src.contains("=>"))
                         || (src.contains('{') && !src.contains('}')));
                 if !kept_flags[fi][bi]

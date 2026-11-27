@@ -2110,6 +2110,21 @@ where
         })
         .collect();
 
+    // Collect all kept excerpts across returned files so cross-file callee promotion can see
+    // helper functions in file A that are called by excerpts in sibling files B, C, D.
+    let all_peer_excerpts: Vec<(String, String)> = final_files
+        .iter()
+        .map(|f| {
+            let txt = f
+                .excerpts
+                .iter()
+                .map(|ex| ex.source.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (f.path.clone(), txt)
+        })
+        .collect();
+
     for fe in &mut final_files {
         // Zero-cost intra- & cross-file call-graph closure on files with Stage 3 excerpts.
         if !fe.excerpts.is_empty() && !fe.source_omitted {
@@ -2118,7 +2133,20 @@ where
                 .filter(|(p, _)| p != &fe.path)
                 .map(|(_, s)| s.as_str())
                 .collect();
-            promote_intra_file_call_graph(&repo, fe, asks_tests_final, &peer_syms, &query_terms);
+            let peer_excerpt_text: String = all_peer_excerpts
+                .iter()
+                .filter(|(p, _)| p != &fe.path)
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            promote_intra_file_call_graph(
+                &repo,
+                fe,
+                asks_tests_final,
+                &peer_syms,
+                &peer_excerpt_text,
+                &query_terms,
+            );
         }
         fe.score = round4(fe.score);
         fe.priority = fe.priority.map(round4);
@@ -2429,6 +2457,7 @@ fn promote_intra_file_call_graph(
     fe: &mut FileEvidence,
     asks_tests: bool,
     peer_syms: &[&str],
+    peer_excerpt_text: &str,
     query_terms: &[crate::hybrid::QueryTerm],
 ) {
     let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path) else {
@@ -2521,10 +2550,17 @@ fn promote_intra_file_call_graph(
                 continue;
             }
             let call_pat = format!("{sn}(");
-            let count = active_text.matches(&call_pat).count();
+            let intra_cnt = active_text.matches(&call_pat).count();
+            let peer_cnt = if hop == 0 {
+                peer_excerpt_text.matches(&call_pat).count()
+            } else {
+                0
+            };
+            let count = intra_cnt + peer_cnt;
             if count > 0 {
                 // On hop 1 or single-call helpers, require at least one query-term/stem match
-                // so unrelated utility helpers (e.g. request counters) aren't dragged in.
+                // so unrelated utility helpers aren't dragged in; functions called >= 2 times
+                // across same-file or sibling-file excerpts are core shared helpers.
                 let lo = s.saturating_sub(1).min(file_lines.len());
                 let hi = e.min(file_lines.len());
                 let body_low = file_lines[lo..hi].join("\n").to_lowercase();
@@ -2598,14 +2634,42 @@ fn promote_intra_file_call_graph(
     }
     if !ref_consts.is_empty() {
         ref_consts.sort_by_key(|(s, e, _)| (*s, *e));
-        let (cs, mut ce, first_name) = ref_consts[0].clone();
-        for &(s, e, _) in &ref_consts[1..] {
-            if s <= ce + 3 && e.saturating_sub(cs) < 12 {
-                ce = ce.max(e);
+        // Keep each referenced constant's exact span in `fe.leads`, while rendering contiguous
+        // referenced constants as one compact source block without misreporting any constant's span.
+        let (cs, mut ce, _) = ref_consts[0].clone();
+        let mut grouped = vec![ref_consts[0].clone()];
+        for item in &ref_consts[1..] {
+            if item.0 <= ce + 3 && item.1.saturating_sub(cs) < 12 {
+                ce = ce.max(item.1);
+                grouped.push(item.clone());
             }
         }
         if !overlaps_existing(&fe.excerpts, cs, ce) {
-            promoted.push((first_name, cs, ce, 0.91));
+            let lo = cs.saturating_sub(1).min(file_lines.len());
+            let hi = ce.min(file_lines.len());
+            let snippet = file_lines[lo..hi].join("\n");
+            if !snippet.trim().is_empty() {
+                fe.excerpts.push(crate::types::Excerpt {
+                    start_line: cs,
+                    end_line: ce,
+                    source: snippet,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    partial: false,
+                });
+                for (s, e, cname) in grouped {
+                    if !fe.leads.iter().any(|l| l.name == cname) {
+                        fe.leads.push(crate::types::ReadingLead {
+                            name: cname,
+                            start_line: s,
+                            end_line: e,
+                            source_byte_start: None,
+                            source_byte_end: None,
+                            score: 0.91,
+                        });
+                    }
+                }
+            }
         }
     }
     schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
