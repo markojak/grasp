@@ -644,10 +644,19 @@ where
             .into_iter()
             .filter_map(|sp| {
                 let r = range_for_span(sp);
-                let partial = r.is_partial();
                 let mut start_line = r.start_line;
                 let end_line = r.end_line;
-                let text = if partial {
+                // Mark as partial whenever byte-sliced OR overlapping any split chunk unit
+                // (e.g. a giant function like `run()` split into line-aligned chunks) OR
+                // omitting a trait/impl container header that isn't inside this block.
+                let overlaps_chunk = inspection.units.iter().any(|u| {
+                    u.partial
+                        && u.range.start_line <= end_line
+                        && u.range.end_line >= start_line
+                        && !(start_line <= u.range.start_line && end_line >= u.range.end_line && !u.partial)
+                });
+                let partial = r.is_partial() || overlaps_chunk;
+                let text = if r.is_partial() {
                     source[sp.start..sp.end].to_string()
                 } else {
                     // Trim stray closing braces / blank lines left over from a preceding
@@ -665,13 +674,18 @@ where
                 if text.trim().is_empty() {
                     return None;
                 }
+                // Detect trait/method snippets missing an outer closing brace so agents
+                // never mistake a partial trait excerpt for the entire trait.
+                let opens = text.bytes().filter(|&b| b == b'{').count();
+                let closes = text.bytes().filter(|&b| b == b'}').count();
+                let unbalanced = opens != closes;
                 Some(Excerpt {
                     start_line,
                     end_line,
                     source: text,
                     source_byte_start: r.source_byte_start,
                     source_byte_end: r.source_byte_end,
-                    partial,
+                    partial: partial || unbalanced,
                 })
             })
             .collect()

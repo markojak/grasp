@@ -5,9 +5,9 @@ use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatu
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 38_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
-const HIGH_SCORE_EXCERPT_LINES: usize = 155;
+const HIGH_SCORE_EXCERPT_LINES: usize = 175;
 const BOILERPLATE_EXCERPT_LINES: usize = 28;
-const MIN_OMITTED_LINES: usize = 8;
+const MIN_OMITTED_LINES: usize = 14;
 const SIGNATURE_HEAD_LINES: usize = 16;
 
 fn term_stem(term: &str) -> &str {
@@ -368,15 +368,19 @@ pub fn render_result_text(
         let soft_cap = if fair_quota == usize::MAX {
             usize::MAX
         } else {
-            fair_quota.saturating_mul(9) / 5
+            fair_quota.saturating_mul(2)
         };
-        for bi in order {
+        for (rank_in_file, bi) in order.into_iter().enumerate() {
             let bytes = blocks[bi].1.len();
             let is_bp = looks_like_boilerplate_block(&blocks[bi].1);
             // Once a file already has executable code kept in Pass 1, defer pure boilerplate
-            // (`Cli`/`AuthCommandArgs`/`ProfileConfig::default`) to Pass 2 so high-scoring
-            // functions in other files (`resolve_profile`, `build_auth_headers`) get priority.
+            // (`Cli`/`AuthCommandArgs`/`ProfileConfig::default`) and lower-scoring fragments
+            // to Pass 2 so every file's top-ranked symbols (`build_auth_headers`, `resolve_profile`,
+            // `is_sensitive_name`) get guaranteed budget first.
             if is_bp && used_in_file > 0 {
+                continue;
+            }
+            if rank_in_file >= 3 && used_in_file > 0 && block_scores[fi][bi] < 24.0 {
                 continue;
             }
             let limit = if is_bp { fair_quota } else { soft_cap };

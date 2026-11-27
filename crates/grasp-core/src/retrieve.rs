@@ -1754,10 +1754,14 @@ where
                 .units
                 .into_iter()
                 .filter(|u| {
+                    let is_inline_test = u.name == "tests"
+                        || u.name.starts_with("tests.")
+                        || u.name.starts_with("tests::");
                     !u.class_context
                         && u.name != "source"
                         && u.name != "imports"
                         && !u.name.ends_with(".imports")
+                        && (asks_tests_final || !is_inline_test)
                 })
                 .map(|u| {
                     let u_lower = u.name.to_lowercase();
@@ -1811,11 +1815,11 @@ where
     }
 
     // If an interrupted/timed-out run finished discovery with zero excerpts, attach compact
-    // zero-cost Tree-sitter excerpts around the top matched symbol of the top 3 files so
-    // bounded `--timeout` results still give immediate readable code.
+    // zero-cost Tree-sitter excerpts around the top matched symbol of the top 5 files so
+    // bounded `--timeout` results still give rich, immediately readable production code.
     let had_any_excerpts = final_files.iter().any(|f| !f.excerpts.is_empty());
     if !had_any_excerpts && (cancelled.load(Ordering::Relaxed) || issues.contains_key("request-limit")) {
-        for fe in final_files.iter_mut().take(3) {
+        for fe in final_files.iter_mut().take(5) {
             if let Some(top_lead) = fe.leads.first().cloned()
                 && let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path)
             {
@@ -1824,7 +1828,7 @@ where
                     continue;
                 }
                 let s = top_lead.start_line.clamp(1, file_lines.len());
-                let e = top_lead.end_line.min(s + 39).clamp(s, file_lines.len());
+                let e = top_lead.end_line.min(s + 54).clamp(s, file_lines.len());
                 let snippet = file_lines[s - 1..e].join("\n");
                 if !snippet.trim().is_empty() {
                     fe.excerpts.push(crate::types::Excerpt {
