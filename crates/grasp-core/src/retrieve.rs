@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
 const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 1_350;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 1_650;
 const DIR_CONTENT_BUDGET_BYTES: usize = 2_000;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
@@ -742,9 +742,74 @@ where
                         }
                     }
                 }
+                // 1d. Promote cross-file orchestrators (non-test, non-barrel code files that
+                // directly import >= 2 already-admitted files — e.g. an evaluator importing both
+                // cache + trace, or a composition root / worker / deploy script importing multiple
+                // core modules). Always runs even on small repos where Seed 1 already saw all files.
+                let admitted_set: HashSet<String> = candidates
+                    .values()
+                    .filter(|c| c.score >= thresholds.admit)
+                    .map(|c| c.path.clone())
+                    .collect();
+                if admitted_set.len() >= 2 {
+                    let asks_tests_orch = query_mentions_tests(&options.query);
+                    let empty_scored: HashSet<String> = HashSet::new();
+                    let rev_callers = find_reverse_importers(
+                        &repo,
+                        &admitted_set,
+                        &empty_scored,
+                        &plan.all_eligible_paths,
+                        &options.query,
+                        16,
+                    );
+                    let mut orch_hits: Vec<(usize, usize, String)> = Vec::new();
+                    for caller in rev_callers {
+                        if candidates.contains_key(&caller)
+                            || caller.ends_with("/index.ts")
+                            || caller.ends_with("/mod.rs")
+                            || caller.ends_with("/lib.rs")
+                        {
+                            continue;
+                        }
+                        let low_p = caller.to_ascii_lowercase();
+                        if !asks_tests_orch
+                            && (low_p.contains(".test.")
+                                || low_p.contains(".spec.")
+                                || low_p.contains("/__tests__/"))
+                        {
+                            continue;
+                        }
+                        if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&caller, true) {
+                            let imps = crate::hybrid::resolve_local_imports(
+                                &caller,
+                                &snap.source,
+                                &plan.all_eligible_paths,
+                            );
+                            let edge_cnt = imps.iter().filter(|i| admitted_set.contains(*i)).count();
+                            let body_low = snap.source.to_lowercase();
+                            let q_hits = q_terms
+                                .iter()
+                                .filter(|qt| qt.term.len() >= 4 && body_low.contains(&qt.term))
+                                .count();
+                            if edge_cnt >= 2 && q_hits >= 2 {
+                                orch_hits.push((edge_cnt, q_hits, caller));
+                            }
+                        }
+                    }
+                    orch_hits.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    for (_, _, caller) in orch_hits.into_iter().take(2) {
+                        if !topic_promoted.contains(&caller) {
+                            topic_promoted.push(caller);
+                        }
+                    }
+                }
                 topic_promoted.sort();
                 topic_promoted.dedup();
-                for imp in topic_promoted.into_iter().take(4) {
+                for imp in topic_promoted.into_iter().take(5) {
                     if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
                         let preview = build_nav_file_preview(&snap, &options.query);
                         previews.insert(imp.clone(), preview);
@@ -1366,15 +1431,23 @@ where
     }
 
     // Recompute adaptive Stage 3 deep-selection window on the priority-ordered candidates.
+    // Skip low-priority Stage-2-rejected files (< 0.30) once at least 3 high-priority files exist
+    // so focused queries don't burn 10+ Stage-3 model calls on peripheral files.
     let best_nav = ordered.first().map(|c| c.score).unwrap_or(0.0);
     let adaptive_floor = (best_nav - 0.32).max(thresholds.admit + 0.05);
     let deep_count = if strategy == RetrievalStrategy::Hybrid {
         let qualified = ordered
             .iter()
             .take(MAX_DEEP_SELECT_FILES)
-            .filter(|c| c.score >= adaptive_floor)
+            .filter(|c| {
+                let stage2_ok = files
+                    .get(&c.path)
+                    .and_then(|fe| fe.priority)
+                    .is_none_or(|p| p >= 0.30);
+                c.score >= adaptive_floor && stage2_ok
+            })
             .count();
-        qualified.max(ordered.len().min(5)).min(MAX_DEEP_SELECT_FILES)
+        qualified.max(ordered.len().min(3)).min(MAX_DEEP_SELECT_FILES)
     } else {
         ordered.len().min(MAX_DEEP_SELECT_FILES * 2)
     };
@@ -1787,18 +1860,18 @@ where
                         && qt.term.starts_with(stem_prefix)))
         })
     };
-    // Prune weak tail files with zero excerpts OR Stage-2-rejected low priority (< 0.20) when
+    // Prune weak tail files with zero excerpts OR Stage-2-rejected low priority (< 0.30) when
     // strong evidence already exists, never pruning files whose filename stem directly matches
     // a query term, and cap total returned files to keep parent-agent context focused.
     let tail_keep_threshold = (thresholds.source_display + 0.02).min(0.95);
     let strong_excerpt_files = final_files.iter().filter(|f| !f.excerpts.is_empty()).count();
-    if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 4 {
+    if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 3 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
-            if f.priority.is_some_and(|p| p < 0.20) && f.excerpts.is_empty() && !stem_matches_query(&f.path) {
+            if f.priority.is_some_and(|p| p < 0.30) && f.excerpts.is_empty() && !stem_matches_query(&f.path) {
                 continue;
             }
-            if idx < 6
+            if idx < 4
                 || !f.excerpts.is_empty()
                 || f.score >= tail_keep_threshold
                 || stem_matches_query(&f.path)

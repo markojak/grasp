@@ -114,14 +114,29 @@ fn cap_excerpt_lines(
         })
         .collect();
 
-    // 2. Preserve the opening signature + pick the highest query-matching interior window.
+    // 2. Preserve the opening signature + pick the highest query-matching interior window
+    //    (reserving 20 tail lines when the tail contains assertions/returns/query hits so E2E
+    //    test assertions and final return logic survive elision).
     let head_lines = SIGNATURE_HEAD_LINES.min(line_limit / 2).min(total);
-    let body_budget = line_limit.saturating_sub(head_lines);
-    if total > head_lines + body_budget + MIN_OMITTED_LINES && !query_terms.is_empty() {
+    let tail_has_signal = total > line_limit + MIN_OMITTED_LINES
+        && raw_lines[total.saturating_sub(24)..].iter().any(|l| {
+            let low = l.to_lowercase();
+            low.contains("assert")
+                || low.contains("expect(")
+                || query_terms.iter().any(|qt| line_matches_term(&low, qt))
+        });
+    let tail_reserve = if tail_has_signal && line_limit >= 60 {
+        22
+    } else {
+        0
+    };
+    let body_budget = line_limit.saturating_sub(head_lines + tail_reserve);
+    let body_end_cap = total.saturating_sub(tail_reserve);
+    if body_end_cap > head_lines + body_budget + MIN_OMITTED_LINES && !query_terms.is_empty() {
         let mut best_start = head_lines;
         let mut best_score = 0.0f64;
-        for cand_start in head_lines..=(total.saturating_sub(body_budget)) {
-            let cand_end = (cand_start + body_budget).min(total);
+        for cand_start in head_lines..=(body_end_cap.saturating_sub(body_budget)) {
+            let cand_end = (cand_start + body_budget).min(body_end_cap);
             let mut sum = 0.0f64;
             let mut distinct = 0usize;
             for qt in query_terms {
@@ -144,19 +159,18 @@ fn cap_excerpt_lines(
             }
         }
         if best_score > 0.0 {
-            let best_end = (best_start + body_budget).min(total);
-            // Snap tiny gaps (< MIN_OMITTED_LINES) so we never emit a silly "2 lines omitted" marker.
+            let best_end = (best_start + body_budget).min(body_end_cap);
             let snapped_start = if best_start.saturating_sub(head_lines) < MIN_OMITTED_LINES {
                 head_lines
             } else {
                 best_start
             };
-            let snapped_end = if total.saturating_sub(best_end) < MIN_OMITTED_LINES {
-                total
+            let snapped_end = if body_end_cap.saturating_sub(best_end) < MIN_OMITTED_LINES {
+                body_end_cap
             } else {
                 best_end
             };
-            let mut out: Vec<String> = Vec::with_capacity(line_limit + 2);
+            let mut out: Vec<String> = Vec::with_capacity(line_limit + 3);
             for line in &raw_lines[..head_lines] {
                 out.push((*line).to_string());
             }
@@ -172,7 +186,18 @@ fn cap_excerpt_lines(
             for line in &raw_lines[snapped_start..snapped_end] {
                 out.push((*line).to_string());
             }
-            if snapped_end < total {
+            if tail_reserve > 0 && snapped_end < body_end_cap {
+                let om = body_end_cap - snapped_end;
+                let om_s = start_line + snapped_end;
+                let om_e = start_line + body_end_cap - 1;
+                out.push(format!(
+                    "... ({om} lines omitted: lines {om_s}-{om_e}; read {} for full block)",
+                    quote(path)
+                ));
+                for line in &raw_lines[body_end_cap..total] {
+                    out.push((*line).to_string());
+                }
+            } else if snapped_end < total {
                 let om = total - snapped_end;
                 let om_s = start_line + snapped_end;
                 out.push(format!(

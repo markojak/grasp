@@ -220,7 +220,7 @@ where
         units
     };
 
-    let group_byte_cap = max_state_tokens.saturating_mul(3).clamp(10_500, 17_500);
+    let group_byte_cap = max_state_tokens.saturating_mul(2).clamp(9_500, 12_500);
     let mut groups: Vec<Vec<SourceUnit>> = Vec::new();
     let mut pending: Vec<SourceUnit> = Vec::new();
     for u in &units {

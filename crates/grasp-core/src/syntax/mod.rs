@@ -481,8 +481,13 @@ pub fn build_file_preview(
         seen: Vec::new(),
     };
 
-    // 1. Opening context (imports, module header)
-    builder.push_window(1, lines.len().min(32), budget_bytes / 4, "opening");
+    // 1. Opening context (compact module header so >= 75% of preview budget goes to query matches)
+    builder.push_window(
+        1,
+        lines.len().min(20),
+        (budget_bytes / 5).min(300),
+        "opening",
+    );
 
     // 2. Query-matched declarations (name + body match across all supported languages),
     //    or top disjoint 16-line line-level query windows for YAML/JSON/TOML/unknown files.
