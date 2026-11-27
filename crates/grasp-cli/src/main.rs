@@ -365,6 +365,10 @@ enum ProfileAction {
 enum CacheAction {
     /// Clear all cached model answers
     Clear,
+    /// Show cache directory, entry count, size on disk, and TTL
+    Stats,
+    /// Print the cache directory path
+    Path,
 }
 
 #[tokio::main]
@@ -472,6 +476,38 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     let cache = EvaluationCache::new(CacheOptions::new(cache_dir(), true));
                     cache.clear()?;
                     println!("Cache cleared.");
+                    Ok(ExitCode::SUCCESS)
+                }
+                CacheAction::Path => {
+                    println!("{}", cache_dir().display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                CacheAction::Stats => {
+                    let dir = cache_dir();
+                    let entries_dir = dir.join("entries");
+                    let mut count = 0usize;
+                    let mut total_bytes = 0u64;
+                    if let Ok(rd) = std::fs::read_dir(&entries_dir) {
+                        for entry in rd.flatten() {
+                            if let Ok(meta) = entry.metadata()
+                                && meta.is_file()
+                            {
+                                count += 1;
+                                total_bytes = total_bytes.saturating_add(meta.len());
+                            }
+                        }
+                    }
+                    let opts = CacheOptions::new(dir.clone(), true);
+                    println!("Cache path: {}", dir.display());
+                    println!(
+                        "Entries: {count} ({:.1} KiB on disk; answer-only, no source code stored)",
+                        total_bytes as f64 / 1024.0
+                    );
+                    println!(
+                        "Limits: TTL={}h, max_bytes={:.1} MiB",
+                        opts.ttl_ms / 3_600_000,
+                        opts.max_bytes as f64 / (1024.0 * 1024.0)
+                    );
                     Ok(ExitCode::SUCCESS)
                 }
             },
@@ -750,12 +786,18 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 result.counts.requests,
             );
         } else {
+            let tok_str = if result.counts.input_tokens >= 1_000 {
+                format!("{:.1}k", result.counts.input_tokens as f64 / 1000.0)
+            } else {
+                result.counts.input_tokens.to_string()
+            };
             let _ = writeln!(
                 std::io::stderr(),
-                "grasp: done in {:.1}s ({} files, {} model calls, {} cache hits).",
+                "grasp: done in {:.1}s ({} files, {} model calls, {} input tokens, {} cache hits).",
                 secs,
                 result.files.len(),
                 result.counts.requests,
+                tok_str,
                 result.counts.cache_hits
             );
         }

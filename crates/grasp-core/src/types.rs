@@ -143,6 +143,8 @@ pub struct RetrievalResult {
     pub files: Vec<FileEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_leads: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub additional_lead_symbols: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted_candidates: usize,
     pub repository_context: RepositoryContext,

@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 20_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 24_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -34,6 +34,7 @@ fn looks_like_exported_entry(src: &str) -> bool {
         || src.contains("pub async fn ")
         || src.contains("pub(crate) fn ")
         || src.contains("pub(crate) async fn ")
+        || src.contains("async fn ")
         || src.contains("export function ")
         || src.contains("export async function ")
         || src.contains("export default ")
@@ -526,8 +527,13 @@ pub fn render_result_text(
     } else {
         "relevant files"
     };
+    let sym_note = if no_locations {
+        "top-K sample — pair with rg for exhaustive sweeps"
+    } else {
+        "top-K sample — pair with rg for exhaustive sweeps; symbols: name@start-end"
+    };
     lines.push(format!(
-        "grasp: {} {}{}.",
+        "grasp: {} {}{} ({sym_note}).",
         prepared.len(),
         unit_noun,
         if result.status != RetrievalStatus::Complete {
@@ -546,26 +552,22 @@ pub fn render_result_text(
         ));
     }
 
-    lines.push(if no_locations {
-        "Roles are estimates. Ranked semantic top-K sample (not exhaustive) — pair with rg for full call-site sweeps.".into()
-    } else {
-        "Symbols: name@start-end. Ranked semantic top-K sample (not exhaustive) — pair with rg for full call-site sweeps."
-            .into()
-    });
-
     let inst = if result.repository_context.instruction_files.is_empty() {
         "none found".to_string()
     } else {
-        result
-            .repository_context
-            .instruction_files
-            .iter()
-            .map(|p| quote(p))
-            .collect::<Vec<_>>()
-            .join(", ")
+        format!(
+            "{} (read before editing)",
+            result
+                .repository_context
+                .instruction_files
+                .iter()
+                .map(|p| quote(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     };
     lines.push(format!(
-        "AGENTS.md lookup (root and returned-file ancestors): {inst}{}.",
+        "Repo instructions (AGENTS.md): {inst}{}.",
         if result.repository_context.instruction_lookup_incomplete {
             "; lookup incomplete"
         } else {
@@ -691,7 +693,13 @@ pub fn render_result_text(
         };
         lines.push(extra_note);
         for path in &result.additional_leads {
-            lines.push(format!("- {} — path lead", quote(path)));
+            let hint = result
+                .additional_lead_symbols
+                .get(path)
+                .filter(|v| !v.is_empty())
+                .map(|v| format!(" [{}]", v.join(", ")))
+                .unwrap_or_default();
+            lines.push(format!("- {} — qualified lead{hint}", quote(path)));
         }
     } else if result.omitted_candidates > 0 {
         lines.push(format!(
@@ -815,45 +823,16 @@ pub fn render_result_text(
         }
     }
 
-    let stats_line =
-        if result.counts.requests > 0 || result.counts.cache_hits > 0 || result.counts.wall_ms > 0 {
-            let secs = result.counts.wall_ms as f64 / 1000.0;
-            let tok_str = if result.counts.input_tokens >= 1_000 {
-                format!("{:.1}k", result.counts.input_tokens as f64 / 1000.0)
-            } else {
-                result.counts.input_tokens.to_string()
-            };
-            Some(format!(
-                "Stats: {} {}, {} model {}, {} input tokens, {:.1}s (cache hits: {}).",
-                prepared.len(),
-                if prepared.len() == 1 { "file" } else { "files" },
-                result.counts.requests,
-                if result.counts.requests == 1 { "call" } else { "calls" },
-                tok_str,
-                secs,
-                result.counts.cache_hits
-            ))
-        } else {
-            None
-        };
-
-    if let Some(ref s) = stats_line {
-        lines.push(String::new());
-        lines.push(s.clone());
-    }
-
+    // Omit nondeterministic timing/call counters from stdout (emitted on stderr instead)
+    // so cold and cached stdout context packets remain 100% byte-for-byte deterministic.
     let full = format!("{}\n\nEnd context.\n", lines.join("\n"));
     if max_output_bytes == 0 || full.len() <= max_output_bytes {
         return full;
     }
 
-    let stats_suffix = stats_line
-        .as_ref()
-        .map(|s| format!("\n{s}"))
-        .unwrap_or_default();
     let suffix_template = |omitted_bytes: usize| {
         format!(
-            "\nOutput truncated at the byte limit ({max_output_bytes} bytes); {omitted_bytes} original bytes omitted.{stats_suffix}\n\nEnd context.\n"
+            "\nOutput truncated at the byte limit ({max_output_bytes} bytes); {omitted_bytes} original bytes omitted.\n\nEnd context.\n"
         )
     };
     let worst_suffix = suffix_template(full.len());
@@ -1021,6 +1000,7 @@ mod tests {
                 source_omitted: false,
             }],
             additional_leads: vec!["src/overflow.rs".into()],
+            additional_lead_symbols: std::collections::BTreeMap::new(),
             omitted_candidates: 3,
             repository_context: RepositoryContext {
                 instruction_files: vec![],
@@ -1035,7 +1015,7 @@ mod tests {
 
         let full = render_result_text(&res, 32_000, 100_000, false);
         assert!(full.contains("src/overflow.rs"));
-        assert!(full.contains("not exhaustive"));
+        assert!(full.contains("top-K sample"));
         assert!(full.contains("1 shown of 3 beyond top 1"));
         assert!(full.contains("lines omitted"));
 

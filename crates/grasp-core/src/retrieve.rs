@@ -2274,6 +2274,58 @@ where
         .map(|c| c.path.clone())
         .collect();
 
+    // Populate zero-cost top 2 Tree-sitter symbol hints (`name@line`) for each overflow path
+    // so agents know why each additional lead qualified without opening it blindly.
+    let mut additional_lead_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in &additional_leads {
+        if let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(path) {
+            let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+            let mut syms: Vec<(f64, usize, String)> = insp
+                .units
+                .into_iter()
+                .filter(|u| {
+                    !u.class_context
+                        && u.name != "source"
+                        && u.name != "imports"
+                        && !u.name.ends_with(".imports")
+                })
+                .map(|u| {
+                    let u_low = u.name.to_lowercase();
+                    let hits: f64 = query_terms
+                        .iter()
+                        .filter(|qt| {
+                            qt.term.len() >= 3
+                                && (u_low.contains(&qt.term)
+                                    || (qt.term.is_ascii()
+                                        && qt.term.len() >= 5
+                                        && u_low.contains(&qt.term[..5])))
+                        })
+                        .map(|qt| qt.weight)
+                        .sum();
+                    (hits, u.range.start_line, format!("{}@{}", u.name, u.range.start_line))
+                })
+                .collect();
+            syms.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut deduped = Vec::new();
+            for (_, _, s) in syms {
+                let base = s.split('@').next().unwrap_or(&s);
+                if !deduped.iter().any(|x: &String| x.split('@').next() == Some(base)) {
+                    deduped.push(s);
+                    if deduped.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if !deduped.is_empty() {
+                additional_lead_symbols.insert(path.clone(), deduped);
+            }
+        }
+    }
+
     if let Some(rl) = issues.get_mut("request-limit") {
         *rl = (*rl).min(1);
     }
@@ -2308,6 +2360,7 @@ where
         status,
         files: final_files,
         additional_leads,
+        additional_lead_symbols,
         omitted_candidates,
         repository_context: repo_ctx,
         issues: issue_list,
