@@ -2120,7 +2120,7 @@ where
                 .filter(|(p, _)| p != &fe.path)
                 .map(|(_, s)| s.as_str())
                 .collect();
-            promote_intra_file_call_graph(&repo, fe, asks_tests_final, &peer_syms);
+            promote_intra_file_call_graph(&repo, fe, asks_tests_final, &peer_syms, &query_terms);
         }
         fe.score = round4(fe.score);
         fe.priority = fe.priority.map(round4);
@@ -2334,6 +2334,7 @@ fn promote_intra_file_call_graph(
     fe: &mut FileEvidence,
     asks_tests: bool,
     peer_syms: &[&str],
+    query_terms: &[crate::hybrid::QueryTerm],
 ) {
     let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path) else {
         return;
@@ -2427,7 +2428,25 @@ fn promote_intra_file_call_graph(
             let call_pat = format!("{sn}(");
             let count = active_text.matches(&call_pat).count();
             if count > 0 {
-                hop_hits.push((name.clone(), s, e, count));
+                // On hop 1 or single-call helpers, require at least one query-term/stem match
+                // so unrelated utility helpers (e.g. request counters) aren't dragged in.
+                let lo = s.saturating_sub(1).min(file_lines.len());
+                let hi = e.min(file_lines.len());
+                let body_low = file_lines[lo..hi].join("\n").to_lowercase();
+                let matches_q = query_terms.iter().any(|qt| {
+                    if qt.term.len() < 4 {
+                        return false;
+                    }
+                    let stem = if qt.term.is_ascii() && qt.term.len() >= 5 {
+                        &qt.term[..5]
+                    } else {
+                        qt.term.as_str()
+                    };
+                    body_low.contains(&qt.term) || (stem.len() >= 5 && body_low.contains(stem))
+                });
+                if count >= 2 || (hop == 0 && matches_q) {
+                    hop_hits.push((name.clone(), s, e, count));
+                }
             }
         }
         hop_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
@@ -2490,6 +2509,36 @@ fn promote_intra_file_call_graph(
             }
         } else {
             promoted.push((name, s, e, 0.92));
+        }
+    }
+
+    // Pass A3: promote a substantive constructor (`Evaluator::new`, etc., > 12 lines) when its
+    // body constructs one of the kept/referenced domain schema types (e.g. `CacheNamespace`).
+    for (name, &(s, e)) in &decls {
+        if !name.ends_with(".new")
+            || overlaps_existing(&fe.excerpts, s, e)
+            || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
+        {
+            continue;
+        }
+        let span_lines = e.saturating_sub(s) + 1;
+        if !(14..=65).contains(&span_lines) {
+            continue;
+        }
+        let lo = s.saturating_sub(1).min(file_lines.len());
+        let hi = e.min(file_lines.len());
+        let body = file_lines[lo..hi].join("\n");
+        let refs_peer = peer_syms
+            .iter()
+            .any(|ps| body.contains(&format!("{ps} {{")) || body.contains(&format!("{ps}::")));
+        let body_low = body.to_lowercase();
+        let q_hits = query_terms
+            .iter()
+            .filter(|qt| qt.term.len() >= 4 && body_low.contains(&qt.term))
+            .count();
+        if refs_peer || q_hits >= 2 {
+            promoted.push((name.clone(), s, e, 0.92));
+            break;
         }
     }
 

@@ -41,10 +41,11 @@ fn looks_like_exported_entry(src: &str) -> bool {
 
 fn looks_like_boilerplate_block(src: &str) -> bool {
     let trimmed = src.trim();
+    let line_cnt = trimmed.lines().count();
     if trimmed.contains("fn default(")
         || trimmed.contains("fn as_str(")
         || trimmed.contains("fn from(")
-        || trimmed.contains("fn new(")
+        || (trimmed.contains("fn new(") && line_cnt <= 14)
         || trimmed.contains("cliclack::")
         || trimmed.contains("#[arg(")
     {
@@ -62,7 +63,6 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
     // Compact (<= 30 line) public domain structs/interfaces/types (e.g. CachedEntry,
     // CacheNamespace, TraceEntry, GateConfig) carry critical schema facts; only treat
     // oversized (> 30 line) type/const/enum blocks as boilerplate.
-    let line_cnt = trimmed.lines().count();
     let is_compact_pub_schema = line_cnt <= 30
         && (trimmed.contains("pub struct ")
             || trimmed.contains("pub enum ")
