@@ -23,10 +23,9 @@ Every number traces to [BENCHMARKS.md](../BENCHMARKS.md).
 
 ## What is illustrative
 
-- The hero terminal is a real run (`grasp "How are candidate files discovered and ranked before the
-  model scores them?" .`), condensed: the progress line is shortened, the role column and
-  most of the excerpt are dropped, one of ten declaration leads is shown, and scores come from the
-  same run's `--format json`.
+- The hero terminal is a real run (`grasp "How is the answer cache keyed?" .`), condensed: the
+  progress output is one line, the role column is dropped, the first excerpt is cut to two lines,
+  one of its declaration leads is shown, and scores come from the same run's `--format json`.
 - The 3D pipeline uses a synthetic layout, query, paths and scores at the benchmark repository's
   size; the 48 candidates and 6 returned are illustrative.
 - Which squares fill in the smaller-models card is illustrative; the totals are measured.

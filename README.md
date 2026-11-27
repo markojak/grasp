@@ -1,6 +1,6 @@
 # grasp
 
-<p align="center"><img src="assets/hero.gif" alt="grasp answering &quot;How are candidate files discovered and ranked before the model scores them?&quot; on its own repository with ranked files, a verbatim excerpt and declaration leads" width="100%"></p>
+<p align="center"><img src="assets/hero.gif" alt="grasp answering &quot;How is the answer cache keyed?&quot; on its own repository: six ranked files, a verbatim excerpt and the request_hash declaration lead" width="100%"></p>
 
 Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **semantic code retrieval** powered by any **System 1** or **OpenAI-compatible** decision model.
 
@@ -8,7 +8,7 @@ Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **semantic co
 
 ## How It Works
 
-<p align="center"><img src="assets/how-it-works.gif" alt="Isometric animation: a 6,593-file repository, a local Rust pass that picks about 50 candidates, a decision model that scores them, and six ranked files with excerpts handed to the coding agent" width="100%"></p>
+<p align="center"><img src="assets/how-it-works.gif" alt="Isometric animation: a 6,593-file repository, a local Rust pass that picks candidates, a decision model that scores them, and six ranked files with excerpts handed to the coding agent" width="100%"></p>
 
 1. **Local Rust pass** (under a second, no model calls): walk the repository, drop ignored and secret-bearing files, rank with BM25 and Tree-sitter declarations, and expand along imports.
 2. **A small decision model judges** the candidates in batches, returning calibrated yes/no and rubric probabilities rather than generated prose.
