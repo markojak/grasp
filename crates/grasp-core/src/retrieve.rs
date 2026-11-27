@@ -2474,7 +2474,7 @@ fn promote_intra_file_call_graph(
         }
     }
     schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-    for (name, s, e, _) in schema_hits.into_iter().take(2) {
+    for (name, s, e, _) in schema_hits.into_iter().take(3) {
         promoted.push((name, s, e, 0.91));
     }
 

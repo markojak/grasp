@@ -324,7 +324,14 @@ where
                         || u_src.contains("func ")
                         || u_src.contains("=>")
                 });
-                let kind_mult = if has_substantive_fn { 1.0 } else { 0.45 };
+                let is_cli_args_group = chunk.contains("#[arg(") && !chunk.contains("async fn ");
+                let kind_mult = if is_cli_args_group {
+                    0.30
+                } else if has_substantive_fn {
+                    1.0
+                } else {
+                    0.45
+                };
                 GroupScore {
                     matched,
                     sym_bonus: sym_name_bonus,
