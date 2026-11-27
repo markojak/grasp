@@ -1,5 +1,5 @@
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
-use crate::types::{InventoryResult, RetrievalResult, RetrievalStatus};
+use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
@@ -7,20 +7,71 @@ const MAX_RENDERED_EXCERPT_LINES: usize = 80;
 const ELIDE_HEAD_LINES: usize = 55;
 const ELIDE_TAIL_LINES: usize = 15;
 
-fn cap_excerpt_lines(path: &str, start_line: usize, end_line: usize, source: &str) -> String {
+/// Cap oversized excerpts to ~80 lines while centering on the highest-scoring declaration
+/// lead overlapping this block so the primary function signature and body survive elision.
+fn cap_excerpt_lines(
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+    source: &str,
+    leads: &[ReadingLead],
+) -> String {
     let raw_lines: Vec<&str> = source.split('\n').collect();
-    if raw_lines.len() <= MAX_RENDERED_EXCERPT_LINES {
+    let total = raw_lines.len();
+    if total <= MAX_RENDERED_EXCERPT_LINES {
         return source.to_string();
     }
-    let head_end = ELIDE_HEAD_LINES.min(raw_lines.len());
-    let tail_start = raw_lines.len().saturating_sub(ELIDE_TAIL_LINES).max(head_end);
+
+    // Find the highest-scoring lead overlapping [start_line, end_line].
+    let anchor_lead = leads
+        .iter()
+        .filter(|l| l.start_line <= end_line && l.end_line >= start_line)
+        .max_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.start_line.cmp(&a.start_line))
+        });
+
+    if let Some(lead) = anchor_lead {
+        let rel_anchor = lead.start_line.saturating_sub(start_line);
+        // Only switch from head+tail to symbol-centered when the anchor is past line 25
+        // (i.e. inside the middle region that blind head+tail would otherwise cut!).
+        if rel_anchor >= 25 && rel_anchor < total {
+            let win_start = rel_anchor.saturating_sub(3);
+            let win_end = (win_start + MAX_RENDERED_EXCERPT_LINES).min(total);
+            let mut out: Vec<String> = Vec::with_capacity(MAX_RENDERED_EXCERPT_LINES + 2);
+            if win_start > 0 {
+                let om_end = start_line + win_start - 1;
+                out.push(format!(
+                    "... ({win_start} lines omitted: lines {start_line}-{om_end}; read {} for earlier lines)",
+                    quote(path)
+                ));
+            }
+            for line in &raw_lines[win_start..win_end] {
+                out.push((*line).to_string());
+            }
+            if win_end < total {
+                let om = total - win_end;
+                let om_start = start_line + win_end;
+                out.push(format!(
+                    "... ({om} lines omitted: lines {om_start}-{end_line}; read {} for remaining lines)",
+                    quote(path)
+                ));
+            }
+            return out.join("\n");
+        }
+    }
+
+    let head_end = ELIDE_HEAD_LINES.min(total);
+    let tail_start = total.saturating_sub(ELIDE_TAIL_LINES).max(head_end);
     let omitted = tail_start.saturating_sub(head_end);
     if omitted < 5 {
         return source.to_string();
     }
     let omitted_start_line = start_line + head_end;
     let omitted_end_line = (start_line + tail_start).saturating_sub(1).min(end_line);
-    let mut out = Vec::with_capacity(head_end + 1 + (raw_lines.len() - tail_start));
+    let mut out = Vec::with_capacity(head_end + 1 + (total - tail_start));
     out.extend_from_slice(&raw_lines[..head_end]);
     let marker = format!(
         "... ({omitted} lines omitted: lines {omitted_start_line}-{omitted_end_line}; read {} for full block)",
@@ -65,7 +116,7 @@ pub fn render_result_text(
         let mut kept: Vec<(&crate::types::Excerpt, String)> = Vec::new();
         for ex in &file.excerpts {
             let rendered_src = if cap_blocks {
-                cap_excerpt_lines(&file.path, ex.start_line, ex.end_line, &ex.source)
+                cap_excerpt_lines(&file.path, ex.start_line, ex.end_line, &ex.source, &file.leads)
             } else {
                 ex.source.clone()
             };
@@ -106,9 +157,9 @@ pub fn render_result_text(
     }
 
     lines.push(if no_locations {
-        "Roles are estimates. Declaration locations omitted. Ranked semantic top-K sample (not exhaustive) — pair with rg for complete symbol/caller sweeps.".into()
+        "Roles are estimates. Ranked semantic top-K sample (not exhaustive) — pair with rg for full call-site sweeps.".into()
     } else {
-        "Symbols use name@start-end. Roles are estimates; locations-only files remain reading leads. Ranked semantic top-K sample (not exhaustive) — pair with rg for complete symbol/caller sweeps."
+        "Symbols: name@start-end. Ranked semantic top-K sample (not exhaustive) — pair with rg for full call-site sweeps."
             .into()
     });
 
@@ -136,13 +187,21 @@ pub fn render_result_text(
         lines.push("Interrupted.".into());
     }
     if omitted_count > 0 {
-        lines.push(format!("Source omitted: {omitted_count} file(s)."));
+        lines.push(format!(
+            "Source partially/fully omitted for {omitted_count} file(s) under source cap (locations remain available)."
+        ));
     }
     for w in &result.warnings {
         lines.push(format!("Warning: {}: {}", quote(&w.kind), w.count));
     }
     for i in &result.issues {
         lines.push(format!("Issue: {}: {}", quote(&i.kind), i.count));
+    }
+    if result.issues.iter().any(|i| i.kind == "request-limit") {
+        lines.push(
+            "Hint: search stopped at --max-requests; raise --max-requests for fuller coverage."
+                .into(),
+        );
     }
     if let Some(err) = &result.provider_failure {
         lines.push(format!("Provider error: {}", quote(err)));
@@ -154,7 +213,9 @@ pub fn render_result_text(
         } else {
             file.roles.join(", ")
         };
-        let state = if !excerpts.is_empty() {
+        let state = if !excerpts.is_empty() && *omitted {
+            "source below (partially omitted)"
+        } else if !excerpts.is_empty() {
             "source below"
         } else if *omitted {
             "source omitted"
@@ -163,20 +224,38 @@ pub fn render_result_text(
         } else {
             "locations only"
         };
-        lines.push(format!("- {} — {}; {}", quote(&file.path), roles, state));
+        let top_syms: Vec<String> = file
+            .leads
+            .iter()
+            .filter(|l| l.name != "source" && l.name != "imports")
+            .take(3)
+            .map(|l| inline_label(&l.name))
+            .collect();
+        let sym_hint = if top_syms.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", top_syms.join(", "))
+        };
+        lines.push(format!(
+            "- {} — {}; {}{}",
+            quote(&file.path),
+            roles,
+            state,
+            sym_hint
+        ));
     }
 
     if !result.additional_leads.is_empty() {
         let shown = result.additional_leads.len();
         let extra_note = if result.omitted_candidates > shown {
             format!(
-                "Additional high-scoring paths ({shown} shown; {} total admitted beyond top {} — use rg for exhaustive symbol/caller sweeps):",
+                "Additional qualified paths ({shown} shown of {} beyond top {} — use rg for exhaustive symbol/caller sweeps):",
                 result.omitted_candidates,
                 prepared.len()
             )
         } else {
             format!(
-                "Additional high-scoring paths ({shown} shown — use rg for exhaustive symbol/caller sweeps):"
+                "Additional qualified paths ({shown} shown — use rg for exhaustive symbol/caller sweeps):"
             )
         };
         lines.push(extra_note);
@@ -185,9 +264,9 @@ pub fn render_result_text(
         }
     } else if result.omitted_candidates > 0 {
         lines.push(format!(
-            "Note: {} additional lower-scoring {} admitted beyond top {} (use rg for exhaustive symbol/caller sweeps).",
+            "Note: {} additional qualified {} beyond top {} (use rg for exhaustive symbol/caller sweeps).",
             result.omitted_candidates,
-            if result.omitted_candidates == 1 { "file was" } else { "files were" },
+            if result.omitted_candidates == 1 { "file" } else { "files" },
             prepared.len()
         ));
     }
@@ -250,24 +329,31 @@ pub fn render_result_text(
         }
     }
 
-    if result.counts.requests > 0 || result.counts.cache_hits > 0 || result.counts.wall_ms > 0 {
-        let secs = result.counts.wall_ms as f64 / 1000.0;
-        let tok_str = if result.counts.input_tokens >= 1_000 {
-            format!("{:.1}k", result.counts.input_tokens as f64 / 1000.0)
+    let stats_line =
+        if result.counts.requests > 0 || result.counts.cache_hits > 0 || result.counts.wall_ms > 0 {
+            let secs = result.counts.wall_ms as f64 / 1000.0;
+            let tok_str = if result.counts.input_tokens >= 1_000 {
+                format!("{:.1}k", result.counts.input_tokens as f64 / 1000.0)
+            } else {
+                result.counts.input_tokens.to_string()
+            };
+            Some(format!(
+                "Stats: {} {}, {} model {}, {} input tokens, {:.1}s (cache hits: {}).",
+                prepared.len(),
+                if prepared.len() == 1 { "file" } else { "files" },
+                result.counts.requests,
+                if result.counts.requests == 1 { "call" } else { "calls" },
+                tok_str,
+                secs,
+                result.counts.cache_hits
+            ))
         } else {
-            result.counts.input_tokens.to_string()
+            None
         };
+
+    if let Some(ref s) = stats_line {
         lines.push(String::new());
-        lines.push(format!(
-            "Stats: {} {}, {} model {}, {} input tokens, {:.1}s (cache hits: {}).",
-            prepared.len(),
-            if prepared.len() == 1 { "file" } else { "files" },
-            result.counts.requests,
-            if result.counts.requests == 1 { "call" } else { "calls" },
-            tok_str,
-            secs,
-            result.counts.cache_hits
-        ));
+        lines.push(s.clone());
     }
 
     let full = format!("{}\n\nEnd context.\n", lines.join("\n"));
@@ -275,9 +361,13 @@ pub fn render_result_text(
         return full;
     }
 
+    let stats_suffix = stats_line
+        .as_ref()
+        .map(|s| format!("\n{s}"))
+        .unwrap_or_default();
     let suffix_template = |omitted_bytes: usize| {
         format!(
-            "\nOutput truncated at the byte limit ({max_output_bytes} bytes); {omitted_bytes} original bytes omitted.\n\nEnd context.\n"
+            "\nOutput truncated at the byte limit ({max_output_bytes} bytes); {omitted_bytes} original bytes omitted.{stats_suffix}\n\nEnd context.\n"
         )
     };
     let worst_suffix = suffix_template(full.len());
@@ -459,8 +549,37 @@ mod tests {
         let full = render_result_text(&res, 32_000, 100_000, false);
         assert!(full.contains("src/overflow.rs"));
         assert!(full.contains("not exhaustive"));
-        assert!(full.contains("1 shown; 3 total admitted beyond top 1"));
+        assert!(full.contains("1 shown of 3 beyond top 1"));
         assert!(full.contains("lines omitted"));
+
+        // Verify symbol-centered elision keeps a middle high-scoring function intact.
+        let mut big_lines = Vec::new();
+        for i in 1..=140 {
+            if i == 75 {
+                big_lines.push("pub fn target_redact_secret() { /* critical */ }".to_string());
+            } else {
+                big_lines.push(format!("// padding line {i}"));
+            }
+        }
+        let centered = cap_excerpt_lines(
+            "src/client.rs",
+            1,
+            140,
+            &big_lines.join("\n"),
+            &[ReadingLead {
+                name: "target_redact_secret".into(),
+                start_line: 75,
+                end_line: 80,
+                source_byte_start: None,
+                source_byte_end: None,
+                score: 0.98,
+            }],
+        );
+        assert!(
+            centered.contains("target_redact_secret"),
+            "symbol-centered elision must preserve middle high-scoring symbol:\n{centered}"
+        );
+        assert!(centered.contains("lines omitted: lines 1-"));
 
         let out = render_result_text(&res, 0, 700, false);
         assert!(out.len() <= 700);

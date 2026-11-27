@@ -828,6 +828,20 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
         factor *= 0.30;
     }
 
+    let asks_about_evals = q_lower.contains("eval")
+        || q_lower.contains("atlas")
+        || q_lower.contains("benchmark")
+        || q_lower.contains("harness")
+        || q_lower.contains("mock");
+    if (lower.contains("/atlas/")
+        || lower.contains("/evals/")
+        || lower.contains("/benchmarks/")
+        || lower.contains("/mocks/"))
+        && !asks_about_evals
+    {
+        factor *= 0.55;
+    }
+
     if (lower.contains(".test.") || lower.contains(".spec.") || lower.contains("/__tests__/"))
         && !asks_about_tests
     {
@@ -843,7 +857,7 @@ fn parent_dir(path: &str) -> String {
         .unwrap_or_default()
 }
 
-fn package_prefix(path: &str) -> String {
+pub(crate) fn package_prefix(path: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() >= 2 && matches!(parts[0], "packages" | "apps" | "crates" | "services" | "libs") {
         format!("{}/{}", parts[0], parts[1])

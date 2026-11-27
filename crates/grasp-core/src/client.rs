@@ -845,7 +845,14 @@ pub struct Evaluator {
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     server_ms: AtomicU64,
+    phase: std::sync::atomic::AtomicU8,
 }
+
+pub const PHASE_INDEXING: u8 = 0;
+pub const PHASE_DISCOVERING: u8 = 1;
+pub const PHASE_ASSESSING: u8 = 2;
+pub const PHASE_SELECTING: u8 = 3;
+pub const PHASE_FINALIZING: u8 = 4;
 
 impl Evaluator {
     pub fn new(
@@ -881,6 +888,22 @@ impl Evaluator {
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             server_ms: AtomicU64::new(0),
+            phase: std::sync::atomic::AtomicU8::new(PHASE_INDEXING),
+        }
+    }
+
+    pub fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Relaxed);
+    }
+
+    pub fn phase_label(&self) -> &'static str {
+        match self.phase.load(Ordering::Relaxed) {
+            PHASE_INDEXING => "indexing",
+            PHASE_DISCOVERING => "discovering",
+            PHASE_ASSESSING => "assessing",
+            PHASE_SELECTING => "selecting",
+            PHASE_FINALIZING => "finalizing",
+            _ => "working",
         }
     }
 

@@ -1,10 +1,13 @@
-use crate::client::{EvalError, EvalMeta, Evaluator};
+use crate::client::{
+    EvalError, EvalMeta, Evaluator, PHASE_ASSESSING, PHASE_DISCOVERING, PHASE_FINALIZING,
+    PHASE_SELECTING,
+};
 use crate::config::{PromptMode, RetrievalStrategy};
 use crate::file_types::{classify_file, FileType};
 use crate::fs::{FilesystemPolicy, RepoFilesystem, Snapshot, SnapshotOutcome, MAX_ENTRIES};
 use crate::hybrid::{
     build_hybrid_plan, extract_weighted_terms, find_package_siblings,
-    find_ranked_outgoing_imports, find_reverse_importers, query_mentions_tests,
+    find_ranked_outgoing_imports, find_reverse_importers, package_prefix, query_mentions_tests,
 };
 use crate::prompts::{
     build_batched_assessment_request, build_navigation_request, decl_summaries_from_ranges,
@@ -40,11 +43,12 @@ const HYBRID_REV_CALLER_CAP: usize = 4;
 const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
 const HYBRID_PKG_SIBLING_CAP: usize = 6;
 const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 8;
+const MAX_DEEP_SELECT_FILES: usize = 7;
 const MAX_FOLLOWUP_FILES: usize = 1;
-const MAX_PRE_RANK_CANDIDATES: usize = 16;
+const MAX_PRE_RANK_CANDIDATES: usize = 18;
 const MAX_RETURNED_FILES: usize = 13;
 const ASSESS_BATCH_SIZE: usize = 6;
+const MAX_FILES_PER_PACKAGE_DIVERSE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -338,6 +342,7 @@ where
     // -------------------------------------------------------------------------
     // Stage 1: Discovery (Hybrid BM25+Symbol+Import vs Hierarchical BFS)
     // -------------------------------------------------------------------------
+    evaluator.set_phase(PHASE_DISCOVERING);
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -1019,6 +1024,7 @@ where
     // Stage 2: Fast Batched Role & Priority Assessment (2 calls for up to 12 files)
     // Runs BEFORE declaration selection so Stage 3 focuses strictly on top primary files.
     // -------------------------------------------------------------------------
+    evaluator.set_phase(PHASE_ASSESSING);
     let assess_limit = if strategy == RetrievalStrategy::Hybrid {
         ordered.len().min(MAX_ASSESS_FILES)
     } else {
@@ -1160,9 +1166,18 @@ where
             || q_lower_s2.contains("readme")
             || q_lower_s2.contains("changelog")
             || q_lower_s2.contains("agents.md");
+        let asks_evals_s2 = q_lower_s2.contains("eval")
+            || q_lower_s2.contains("atlas")
+            || q_lower_s2.contains("benchmark")
+            || q_lower_s2.contains("harness")
+            || q_lower_s2.contains("mock");
         let stage2_rank = |c: &Candidate| -> f64 {
             let lower = c.path.to_ascii_lowercase();
             let is_doc = classify_file(&c.path, None) == FileType::Docs;
+            let is_eval = lower.contains("/atlas/")
+                || lower.contains("/evals/")
+                || lower.contains("/benchmarks/")
+                || lower.contains("/mocks/");
             let is_test = lower.contains(".test.")
                 || lower.contains(".spec.")
                 || assessed_map
@@ -1177,8 +1192,8 @@ where
                 .and_then(|(_, p)| *p)
                 .map(|p| 0.50 * c.score + 0.50 * p)
                 .unwrap_or(c.score * 0.82);
-            let role_adj = if is_doc && !asks_docs_s2 {
-                -0.14
+            let mut role_adj = if is_doc && !asks_docs_s2 {
+                -0.24
             } else if is_impl {
                 0.05
             } else if is_test && !asks_tests {
@@ -1186,6 +1201,9 @@ where
             } else {
                 0.0
             };
+            if is_eval && !asks_evals_s2 {
+                role_adj -= 0.09;
+            }
             base + role_adj
         };
         ordered.sort_by(|a, b| {
@@ -1199,6 +1217,27 @@ where
                 })
                 .then_with(|| a.path.cmp(&b.path))
         });
+
+        // Cross-package diversity pass before Stage 3 so a single package cannot monopolize
+        // all deep-selection slots on multi-package monorepo queries.
+        let distinct_pkgs: HashSet<String> = ordered.iter().map(|c| package_prefix(&c.path)).collect();
+        if strategy == RetrievalStrategy::Hybrid && distinct_pkgs.len() >= 3 {
+            let mut pkg_counts: HashMap<String, usize> = HashMap::new();
+            let mut primary = Vec::with_capacity(ordered.len());
+            let mut deferred = Vec::new();
+            for c in ordered.into_iter() {
+                let pkg = package_prefix(&c.path);
+                let cnt = pkg_counts.entry(pkg).or_insert(0);
+                if *cnt < MAX_FILES_PER_PACKAGE_DIVERSE {
+                    *cnt += 1;
+                    primary.push(c);
+                } else {
+                    deferred.push(c);
+                }
+            }
+            primary.extend(deferred);
+            ordered = primary;
+        }
     }
 
     // Recompute adaptive Stage 3 deep-selection window on the priority-ordered candidates.
@@ -1218,6 +1257,7 @@ where
     // -------------------------------------------------------------------------
     // Stage 3 (Concurrent Fan-Out): Declaration Selection on Priority-Ranked Top-K
     // -------------------------------------------------------------------------
+    evaluator.set_phase(PHASE_SELECTING);
     if !stop && !cancelled.load(Ordering::Relaxed) {
         enum SelectTask {
             Selected {
@@ -1450,11 +1490,15 @@ where
         }
     }
 
-    // Final freshness check.
-    for c in &ordered {
-        if repo.is_unchanged(&c.path, &c.content_hash).is_none() {
-            mark_omitted(&mut files, &c.path);
-            *issues.entry("changed".into()).or_insert(0) += 1;
+    // Final freshness check (skip when cancelled/timed out because read_snapshot rejects all
+    // reads under cancellation, which would falsely flag files as "changed" and strip excerpts).
+    evaluator.set_phase(PHASE_FINALIZING);
+    if !cancelled.load(Ordering::Relaxed) {
+        for c in &ordered {
+            if repo.is_unchanged(&c.path, &c.content_hash).is_none() {
+                mark_omitted(&mut files, &c.path);
+                *issues.entry("changed".into()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -1481,6 +1525,11 @@ where
         || q_lower_final.contains("readme")
         || q_lower_final.contains("changelog")
         || q_lower_final.contains("agents.md");
+    let asks_evals_final = q_lower_final.contains("eval")
+        || q_lower_final.contains("atlas")
+        || q_lower_final.contains("benchmark")
+        || q_lower_final.contains("harness")
+        || q_lower_final.contains("mock");
     let rank_key = |f: &FileEvidence| -> f64 {
         let max_decl = f
             .source_decisions
@@ -1488,18 +1537,22 @@ where
             .map(|d| d.score)
             .fold(0.0_f64, f64::max);
         let is_doc = classify_file(&f.path, None) == FileType::Docs;
+        let lower = f.path.to_ascii_lowercase();
+        let is_eval = lower.contains("/atlas/")
+            || lower.contains("/evals/")
+            || lower.contains("/benchmarks/")
+            || lower.contains("/mocks/");
         let excerpt_boost = if !f.excerpts.is_empty() && !is_doc {
             0.06
         } else {
             0.0
         };
         let is_impl = !is_doc && f.roles.iter().any(|r| r == "implementation");
-        let lower = f.path.to_ascii_lowercase();
         let is_test = lower.contains(".test.")
             || lower.contains(".spec.")
             || (f.roles.iter().any(|r| r == "test") && !is_impl);
-        let role_adj = if is_doc && !asks_docs_final {
-            -0.14
+        let mut role_adj = if is_doc && !asks_docs_final {
+            -0.24
         } else if is_impl {
             0.05
         } else if is_test && !asks_tests_final {
@@ -1507,6 +1560,9 @@ where
         } else {
             0.0
         };
+        if is_eval && !asks_evals_final {
+            role_adj -= 0.09;
+        }
         let base = match f.priority {
             Some(p) if max_decl > 0.0 => 0.38 * f.score + 0.32 * p + 0.30 * max_decl,
             Some(p) => 0.50 * f.score + 0.50 * p,
@@ -1526,6 +1582,30 @@ where
             })
             .then_with(|| a.path.cmp(&b.path))
     });
+
+    // Apply soft cross-package diversity cap on final top-K selection when candidates span
+    // multiple packages, keeping overflow files available as deferred/additional path leads.
+    let final_pkgs: HashSet<String> = final_files
+        .iter()
+        .map(|f| package_prefix(&f.path))
+        .collect();
+    if strategy == RetrievalStrategy::Hybrid && final_pkgs.len() >= 3 {
+        let mut pkg_counts: HashMap<String, usize> = HashMap::new();
+        let mut primary = Vec::with_capacity(final_files.len());
+        let mut deferred = Vec::new();
+        for f in final_files {
+            let pkg = package_prefix(&f.path);
+            let cnt = pkg_counts.entry(pkg).or_insert(0);
+            if *cnt < MAX_FILES_PER_PACKAGE_DIVERSE {
+                *cnt += 1;
+                primary.push(f);
+            } else {
+                deferred.push(f);
+            }
+        }
+        primary.extend(deferred);
+        final_files = primary;
+    }
 
     // Prune weak tail files with zero excerpts when strong evidence already exists,
     // and cap total returned files to keep parent-agent context focused.
@@ -1587,26 +1667,29 @@ where
         fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
     }
 
-    // Preserve overflow high-confidence admitted paths as compact 1-line leads so
-    // coding agents never silently lose a real caller/consumer due to the top-K cap.
-    let overflow_cutoff = (thresholds.source_display + 0.08).min(0.95);
+    // Always surface up to 12 remaining qualified admitted paths (sorted by score desc) so the
+    // overflow summary never tells an agent about hidden files without naming actionable paths.
     let returned_paths: HashSet<&str> = final_files.iter().map(|f| f.path.as_str()).collect();
     let omitted_candidates = candidates.len().saturating_sub(final_files.len());
-    let mut overflow_high: Vec<&Candidate> = candidates
+    let mut overflow_all: Vec<&Candidate> = candidates
         .values()
-        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= overflow_cutoff)
+        .filter(|c| !returned_paths.contains(c.path.as_str()))
         .collect();
-    overflow_high.sort_by(|a, b| {
+    overflow_all.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let additional_leads: Vec<String> = overflow_high
+    let additional_leads: Vec<String> = overflow_all
         .into_iter()
         .take(12)
         .map(|c| c.path.clone())
         .collect();
+
+    if let Some(rl) = issues.get_mut("request-limit") {
+        *rl = (*rl).min(1);
+    }
 
     let repo_ctx = find_repository_context(&repo, &final_files);
     let metrics = evaluator.metrics();

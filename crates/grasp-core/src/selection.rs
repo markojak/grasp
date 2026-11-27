@@ -209,36 +209,69 @@ where
     };
     if groups.len() > max_groups {
         let terms = extract_weighted_terms(query);
-        let mut ranked: Vec<(usize, f64, Vec<SourceUnit>)> = groups
+        let group_matches: Vec<(usize, Vec<usize>, Vec<SourceUnit>)> = groups
             .into_iter()
             .enumerate()
             .map(|(idx, grp)| {
                 let start = grp[0].source_byte_start;
                 let end = grp.last().map(|u| u.source_byte_end).unwrap_or(start);
-                let chunk_lower = source
-                    .get(start..end)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mut sc = 0.0f64;
-                let mut distinct = 0usize;
-                for qt in &terms {
+                let chunk_lower = source.get(start..end).unwrap_or("").to_lowercase();
+                let mut matched = Vec::new();
+                for (ti, qt) in terms.iter().enumerate() {
                     if chunk_lower.contains(&qt.term) {
-                        sc += qt.weight;
-                        distinct += 1;
+                        matched.push(ti);
                     }
                 }
-                let total = sc * (1.0 + 0.25 * distinct.saturating_sub(1) as f64);
-                (idx, total, grp)
+                (idx, matched, grp)
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        ranked.truncate(max_groups);
-        ranked.sort_by_key(|(idx, _, _)| *idx);
-        groups = ranked.into_iter().map(|(_, _, grp)| grp).collect();
+
+        // Greedy set-cover group selection: reward uncovered query terms 3x so every facet
+        // of a multi-part query (e.g. credentials + env + redaction + retries + cancellation)
+        // gets a selected declaration group in giant files.
+        let mut covered = vec![false; terms.len()];
+        let mut used = vec![false; group_matches.len()];
+        let mut picked_indices: Vec<usize> = Vec::with_capacity(max_groups);
+
+        for _ in 0..max_groups {
+            let mut best_pos: Option<usize> = None;
+            let mut best_gain = -1.0f64;
+            for (pos, (_, matched, _)) in group_matches.iter().enumerate() {
+                if used[pos] {
+                    continue;
+                }
+                let mut gain = 0.0f64;
+                let mut new_terms = 0usize;
+                for &ti in matched {
+                    if !covered[ti] {
+                        gain += terms[ti].weight * 3.0;
+                        new_terms += 1;
+                    } else {
+                        gain += terms[ti].weight * 0.25;
+                    }
+                }
+                gain *= 1.0 + 0.20 * new_terms.saturating_sub(1) as f64;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_pos = Some(pos);
+                }
+            }
+            let Some(pos) = best_pos else {
+                break;
+            };
+            used[pos] = true;
+            for &ti in &group_matches[pos].1 {
+                covered[ti] = true;
+            }
+            picked_indices.push(pos);
+        }
+        picked_indices.sort_unstable();
+        let picked_set: std::collections::HashSet<usize> = picked_indices.into_iter().collect();
+        groups = group_matches
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, (_, _, grp))| picked_set.contains(&pos).then_some(grp))
+            .collect();
     }
 
     // Scale whole-file byte cap with `max_state_tokens` so larger-context backends send whole
@@ -511,14 +544,26 @@ where
             .map(|sp| {
                 let r = range_for_span(sp);
                 let partial = r.is_partial();
+                let mut start_line = r.start_line;
+                let end_line = r.end_line;
                 let text = if partial {
                     source[sp.start..sp.end].to_string()
                 } else {
-                    lines[r.start_line - 1..r.end_line].join("\n")
+                    // Trim stray closing braces / blank lines left over from a preceding
+                    // declaration when context padding crossed a sibling boundary.
+                    while start_line < end_line {
+                        let t = lines[start_line - 1].trim();
+                        if t.is_empty() || matches!(t, "}" | "};" | "}," | ");" | "])" | "});") {
+                            start_line += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    lines[start_line - 1..end_line].join("\n")
                 };
                 Excerpt {
-                    start_line: r.start_line,
-                    end_line: r.end_line,
+                    start_line,
+                    end_line,
                     source: text,
                     source_byte_start: r.source_byte_start,
                     source_byte_end: r.source_byte_end,

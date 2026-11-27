@@ -176,23 +176,23 @@ struct Cli {
     format: OutputFormat,
 
     /// Record exact requests/responses (without credentials) to DIR/trace.jsonl
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Advanced / Tuning")]
     trace: Option<PathBuf>,
 
     /// Replay responses offline from DIR/trace.jsonl (zero network calls)
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", help_heading = "Advanced / Tuning")]
     replay: Option<PathBuf>,
 
     /// Discovery strategy (hybrid BM25+symbol+import seeding vs pure hierarchical BFS)
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Advanced / Tuning")]
     strategy: Option<StrategyArg>,
 
     /// Decision prompt primitive mode (boolean noul vs calibrated ordinal score + choice)
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Advanced / Tuning")]
     prompt_mode: Option<PromptModeArg>,
 
     /// Override OpenAI-compatible scoring mode (batched json vs token logprobs)
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, help_heading = "Advanced / Tuning")]
     scoring_mode: Option<ScoringModeArg>,
 
     /// Disable disk cache reads and writes
@@ -200,11 +200,11 @@ struct Cli {
     no_cache: bool,
 
     /// Override maximum concurrent provider requests
-    #[arg(long)]
+    #[arg(long, help_heading = "Advanced / Tuning")]
     concurrency: Option<usize>,
 
     /// Maximum provider requests before bounding search
-    #[arg(long, default_value_t = 1_000)]
+    #[arg(long, default_value_t = 1_000, help_heading = "Advanced / Tuning")]
     max_requests: usize,
 
     /// Cap verbatim source bytes (0 = unlimited)
@@ -616,16 +616,19 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         None
     };
 
-    // Emit periodic non-TTY heartbeat on stderr every 5s so coding agents know grasp is working
-    // instead of assuming a 30-90s search hung.
+    // Emit periodic non-TTY heartbeat on stderr every 5s with live phase so coding agents know
+    // both that grasp is alive and which pipeline stage it is currently in.
     let heartbeat_done = Arc::new(AtomicBool::new(false));
+    let heartbeat_emitted = Arc::new(AtomicBool::new(false));
+    let heartbeat_as_json = matches!(progress_mode, ProgressArg::Json);
     let heartbeat_task = match progress_mode {
         ProgressArg::Off => None,
         ProgressArg::Auto if is_tty => None,
         ProgressArg::Auto | ProgressArg::Plain | ProgressArg::Json => {
             let done = heartbeat_done.clone();
+            let emitted = heartbeat_emitted.clone();
             let eval_ref = evaluator.clone();
-            let as_json = matches!(progress_mode, ProgressArg::Json);
+            let as_json = heartbeat_as_json;
             Some(tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -636,13 +639,16 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         break;
                     }
                     let m = eval_ref.metrics();
+                    let phase = eval_ref.phase_label();
                     let secs = started.elapsed().as_secs();
+                    emitted.store(true, Ordering::Relaxed);
                     if as_json {
                         let _ = writeln!(
                             std::io::stderr(),
                             "{}",
                             serde_json::json!({
                                 "event": "progress",
+                                "phase": phase,
                                 "elapsed_s": secs,
                                 "requests": m.requests,
                                 "cache_hits": m.cache_hits,
@@ -652,8 +658,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     } else {
                         let _ = writeln!(
                             std::io::stderr(),
-                            "grasp: searching... {}s ({} model calls, {} cache hits)",
-                            secs,
+                            "grasp: [{phase}] {secs}s ({} model calls, {} cache hits)",
                             m.requests,
                             m.cache_hits
                         );
@@ -701,6 +706,34 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             kind: "timeout".to_string(),
             count: 1,
         });
+    }
+    if heartbeat_emitted.load(Ordering::Relaxed) {
+        let secs = result.counts.wall_ms as f64 / 1000.0;
+        if heartbeat_as_json {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                serde_json::json!({
+                    "event": "done",
+                    "status": result.status,
+                    "files": result.files.len(),
+                    "elapsed_s": (secs * 10.0).round() / 10.0,
+                    "requests": result.counts.requests,
+                    "cache_hits": result.counts.cache_hits,
+                    "input_tokens": result.counts.input_tokens,
+                })
+            );
+        } else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "grasp: done in {:.1}s ({} files, {} model calls, {} cache hits).",
+                secs,
+                result.files.len(),
+                result.counts.requests,
+                result.counts.cache_hits
+            );
+        }
+        let _ = std::io::stderr().flush();
     }
 
     if show_tty_progress {
