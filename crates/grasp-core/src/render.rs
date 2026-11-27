@@ -268,44 +268,60 @@ pub fn render_result_text(
         .map(|v| vec![false; v.len()])
         .collect();
 
-    // Pass 1: allocate up to `fair_quota` per file, prioritizing executable functions with the
-    // highest model lead scores + query-term hits ahead of struct/arg/default boilerplate so
-    // core methods (e.g. post_json, redact_text, main, resolve_profile) always survive the cap!
+    let block_scores: Vec<Vec<f64>> = rendered_per_file
+        .iter()
+        .enumerate()
+        .map(|(fi, blocks)| {
+            let file = &result.files[fi];
+            blocks
+                .iter()
+                .map(|(ex, src)| {
+                    let overlapping: Vec<&ReadingLead> = file
+                        .leads
+                        .iter()
+                        .filter(|l| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                        .collect();
+                    let lead_score = overlapping
+                        .iter()
+                        .map(|l| l.score)
+                        .fold(0.0f64, f64::max);
+                    let sym_name_hit = overlapping.iter().any(|l| {
+                        let u_low = l.name.to_lowercase();
+                        query_terms.iter().any(|qt| line_matches_term(&u_low, qt))
+                    });
+                    let low = src.to_lowercase();
+                    let q_hits: f64 = query_terms
+                        .iter()
+                        .filter(|qt| line_matches_term(&low, qt))
+                        .map(|qt| qt.weight)
+                        .sum::<f64>()
+                        .min(4.0);
+                    let bp_mult = if looks_like_boilerplate_block(src) {
+                        0.40
+                    } else {
+                        1.0
+                    };
+                    let sym_bonus = if sym_name_hit { 6.0 } else { 0.0 };
+                    (lead_score * 30.0 + sym_bonus + q_hits) * bp_mult
+                })
+                .collect()
+        })
+        .collect();
+
+    // Pass 1: allocate up to `fair_quota` per file, prioritizing the highest model-scored
+    // executable functions (e.g. build_auth_headers, redact_text, post_json, main, resolve_profile)
+    // ahead of lower-scoring boilerplate or long orchestrators.
     for (fi, blocks) in rendered_per_file.iter().enumerate() {
-        let file = &result.files[fi];
         let mut used_in_file = 0usize;
         let mut order: Vec<usize> = (0..blocks.len()).collect();
         if cap_blocks && blocks.len() > 1 {
-            let score_blk = |idx: usize| -> f64 {
-                let (ex, src) = &blocks[idx];
-                let lead_score = file
-                    .leads
-                    .iter()
-                    .filter(|l| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
-                    .map(|l| l.score)
-                    .fold(0.0f64, f64::max);
-                let low = src.to_lowercase();
-                let q_hits: f64 = query_terms
-                    .iter()
-                    .filter(|qt| line_matches_term(&low, qt))
-                    .map(|qt| qt.weight)
-                    .sum();
-                let bp_mult = if looks_like_boilerplate_block(src) {
-                    0.42
-                } else {
-                    1.0
-                };
-                (lead_score * 10.0 + q_hits) * bp_mult
-            };
             order.sort_by(|&a, &b| {
-                score_blk(b)
-                    .partial_cmp(&score_blk(a))
+                block_scores[fi][b]
+                    .partial_cmp(&block_scores[fi][a])
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.cmp(&b))
             });
         }
-        // Allow up to 1.4x fair_quota in Pass 1 if a file has high-scoring executable blocks
-        // (prevents dropping a 3.5 KB `post_json` right after a 3.2 KB `build_auth_headers`).
         let soft_cap = if fair_quota == usize::MAX {
             usize::MAX
         } else {
@@ -325,18 +341,28 @@ pub fn render_result_text(
         }
     }
 
-    // Pass 2: fill any remaining budget prioritizing executable function blocks first, then boilerplate.
+    // Pass 2: fill any remaining budget by score order (executable functions first, then boilerplate).
     if remaining != usize::MAX && remaining > 0 {
         for pass_boilerplate in [false, true] {
+            let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
             for (fi, blocks) in rendered_per_file.iter().enumerate() {
                 for (bi, (_, src)) in blocks.iter().enumerate() {
-                    if !kept_flags[fi][bi]
-                        && looks_like_boilerplate_block(src) == pass_boilerplate
-                        && src.len() <= remaining
-                    {
-                        kept_flags[fi][bi] = true;
-                        remaining -= src.len();
+                    if !kept_flags[fi][bi] && looks_like_boilerplate_block(src) == pass_boilerplate {
+                        candidates.push((fi, bi, block_scores[fi][bi]));
                     }
+                }
+            }
+            candidates.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (fi, bi, _) in candidates {
+                let bytes = rendered_per_file[fi][bi].1.len();
+                if bytes <= remaining {
+                    kept_flags[fi][bi] = true;
+                    remaining -= bytes;
                 }
             }
         }
