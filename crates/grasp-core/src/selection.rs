@@ -637,18 +637,22 @@ where
                 whole_ranges.push(r.line_range());
             }
         }
-        for u in &inspection.units {
-            if spans
-                .iter()
-                .any(|sp| sp.start < u.source_byte_end && sp.end > u.source_byte_start)
-            {
-                for &hdr in &u.owner_headers {
-                    // Only include an owner header (e.g. `impl Foo {`) when it sits right next
-                    // to the selected method; distant 1-line owner headers create noisy fragments.
-                    if u.range.start_line.saturating_sub(hdr.end_line) <= 12 {
-                        let (hs, he) = index.byte_span(hdr);
-                        if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
-                            whole_ranges.push(hdr);
+        // Keep owner headers only for non-Rust trait/class contexts where methods lack
+        // standalone signatures; Rust `impl` methods already carry full type-qualified leads
+        // (`Type.method@start-end`), and prepending `impl X {` causes off-by-1 ranges and unclosed braces.
+        let is_rust = snapshot.path.ends_with(".rs");
+        if !is_rust {
+            for u in &inspection.units {
+                if spans
+                    .iter()
+                    .any(|sp| sp.start < u.source_byte_end && sp.end > u.source_byte_start)
+                {
+                    for &hdr in &u.owner_headers {
+                        if u.range.start_line.saturating_sub(hdr.end_line) <= 12 {
+                            let (hs, he) = index.byte_span(hdr);
+                            if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
+                                whole_ranges.push(hdr);
+                            }
                         }
                     }
                 }

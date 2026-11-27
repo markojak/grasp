@@ -2302,7 +2302,11 @@ where
                         })
                         .map(|qt| qt.weight)
                         .sum();
-                    (hits, u.range.start_line, format!("{}@{}", u.name, u.range.start_line))
+                    (
+                        hits,
+                        u.range.start_line,
+                        format!("{}@{}-{}", u.name, u.range.start_line, u.range.end_line),
+                    )
                 })
                 .collect();
             syms.sort_by(|a, b| {
@@ -2657,7 +2661,17 @@ fn promote_intra_file_call_graph(
             }
             if best_hits >= 2 {
                 let ws = s + best_off;
-                let we = (ws + win_len - 1).min(e);
+                let mut we = (ws + win_len - 1).min(e);
+                // Extend up to 14 lines to finish an open statement or block cleanly so
+                // excerpts never stop mid-call (e.g. halfway through `Evaluator::new(`).
+                let max_we = (we + 14).min(e);
+                while we < max_we {
+                    let cur = file_lines.get(we.saturating_sub(1)).map(|l| l.trim()).unwrap_or("");
+                    if cur.ends_with(';') || cur.ends_with('}') {
+                        break;
+                    }
+                    we += 1;
+                }
                 caller_hits.push((name.clone(), ws, we, total_calls, true));
             }
         }
@@ -2695,6 +2709,57 @@ fn promote_intra_file_call_graph(
             }
         } else {
             promoted.push((name, s, e, 0.94));
+        }
+    }
+
+    // Pass C: surface up to 1 high-signal inline test function (`tests.*`) as a 1-line
+    // declaration location lead (NOT a source excerpt) when its name directly matches >= 2
+    // query terms/stems, giving agents a direct jump target to the strongest verification test.
+    if !asks_tests {
+        let mut best_test: Option<(usize, String, usize, usize)> = None;
+        let insp_tests = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+        for u in insp_tests.units {
+            if u.class_context
+                || !(u.name.starts_with("tests.") || u.name.starts_with("tests::"))
+                || u.name.ends_with(".imports")
+            {
+                continue;
+            }
+            let u_low = u.name.to_lowercase();
+            let q_matches = query_terms
+                .iter()
+                .filter(|qt| {
+                    if qt.term.len() < 4 {
+                        return false;
+                    }
+                    let stem = if qt.term.is_ascii() && qt.term.len() >= 5 {
+                        &qt.term[..5]
+                    } else {
+                        qt.term.as_str()
+                    };
+                    u_low.contains(&qt.term) || (stem.len() >= 5 && u_low.contains(stem))
+                })
+                .count();
+            if q_matches >= 2
+                && best_test
+                    .as_ref()
+                    .is_none_or(|b| q_matches > b.0)
+            {
+                best_test = Some((q_matches, u.name, u.range.start_line, u.range.end_line));
+            }
+        }
+        if let Some((_, name, s, e)) = best_test
+            && !fe.leads.iter().any(|l| l.name == name)
+        {
+            fe.leads.push(crate::types::ReadingLead {
+                name,
+                start_line: s,
+                end_line: e,
+                source_byte_start: None,
+                source_byte_end: None,
+                score: 0.72,
+            });
+            added_partial = true;
         }
     }
 
