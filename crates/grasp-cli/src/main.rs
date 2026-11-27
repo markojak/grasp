@@ -700,8 +700,10 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
     if let Some(t) = timeout_task {
         t.abort();
     }
-    if timed_out.load(Ordering::Relaxed) {
+    let was_timed_out = timed_out.load(Ordering::Relaxed);
+    if was_timed_out {
         result.status = RetrievalStatus::Incomplete;
+        result.issues.retain(|i| i.kind != "cancelled");
         result.issues.push(grasp_core::types::IssueCount {
             kind: "timeout".to_string(),
             count: 1,
@@ -714,7 +716,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 std::io::stderr(),
                 "{}",
                 serde_json::json!({
-                    "event": "done",
+                    "event": if was_timed_out { "timeout" } else { "done" },
                     "status": result.status,
                     "files": result.files.len(),
                     "elapsed_s": (secs * 10.0).round() / 10.0,
@@ -722,6 +724,14 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     "cache_hits": result.counts.cache_hits,
                     "input_tokens": result.counts.input_tokens,
                 })
+            );
+        } else if was_timed_out {
+            let _ = writeln!(
+                std::io::stderr(),
+                "grasp: timed out after {:.1}s (partial results: {} files, {} model calls).",
+                secs,
+                result.files.len(),
+                result.counts.requests,
             );
         } else {
             let _ = writeln!(
@@ -754,13 +764,11 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         ),
     }
 
-    let has_operational_issue = result.issues.iter().any(|i| {
-        !matches!(
-            i.kind.as_str(),
-            "low_confidence_budget" | "request-limit" | "resource_limit"
-        )
-    });
-    Ok(exit_code_for_status(result.status, has_operational_issue))
+    let has_incomplete_issue = result
+        .issues
+        .iter()
+        .any(|i| !matches!(i.kind.as_str(), "low_confidence_budget" | "resource_limit"));
+    Ok(exit_code_for_status(result.status, has_incomplete_issue))
 }
 
 fn run_profiles(action: ProfileAction) -> Result<()> {

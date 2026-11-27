@@ -32,8 +32,8 @@ use tokio::task::JoinSet;
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
 const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 2_600;
-const DIR_CONTENT_BUDGET_BYTES: usize = 2_800;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 1_900;
+const DIR_CONTENT_BUDGET_BYTES: usize = 2_400;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
 // Hybrid discovery & deep-selection bounds calibrated for multi-thousand-file monorepos.
@@ -43,7 +43,7 @@ const HYBRID_REV_CALLER_CAP: usize = 4;
 const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
 const HYBRID_PKG_SIBLING_CAP: usize = 6;
 const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 7;
+const MAX_DEEP_SELECT_FILES: usize = 8;
 const MAX_FOLLOWUP_FILES: usize = 1;
 const MAX_PRE_RANK_CANDIDATES: usize = 18;
 const MAX_RETURNED_FILES: usize = 13;
@@ -1629,9 +1629,26 @@ where
     // leads sharing the same symbol name (e.g. giant functions split into many chunks).
     let query_terms = extract_weighted_terms(&options.query);
     for fe in &mut final_files {
+        if fe.roles.is_empty() {
+            let lower = fe.path.to_ascii_lowercase();
+            let fallback_role = if lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains("/__tests__/")
+            {
+                "test"
+            } else {
+                match classify_file(&fe.path, None) {
+                    FileType::Config => "config",
+                    FileType::Docs => "docs",
+                    FileType::Code => "source",
+                    _ => "data",
+                }
+            };
+            fe.roles.push(fallback_role.to_string());
+        }
         if fe.leads.is_empty()
             && fe.excerpts.is_empty()
-            && let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&fe.path, true)
+            && let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path)
         {
             let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
             let mut local_leads: Vec<crate::types::ReadingLead> = insp

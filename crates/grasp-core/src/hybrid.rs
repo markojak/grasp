@@ -468,9 +468,12 @@ pub fn resolve_local_imports(
         }
     }
 
-    // 2. Rust `mod foo;` submodules: inside `lib.rs` / `main.rs` / `mod.rs` they live directly
-    //    under `base_dir/{m}.rs`; inside a regular module `foo.rs` they live under `base_dir/foo/{m}.rs`.
+    // 2. Rust `mod foo;` submodules and `use crate::foo` intra-crate imports.
     if source_path.ends_with(".rs") {
+        static RUST_CRATE_USE_RE: OnceLock<Regex> = OnceLock::new();
+        let crate_use_re = RUST_CRATE_USE_RE
+            .get_or_init(|| Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+crate::([A-Za-z0-9_]+)").unwrap());
+
         let fname = Path::new(source_path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -486,6 +489,18 @@ pub fn resolve_local_imports(
             let m = &caps[1];
             let joined = mod_root.join(m).to_string_lossy().replace('\\', "/");
             try_candidates(&joined, &[".rs", "/mod.rs"]);
+        }
+
+        // Locate enclosing `.../src` directory so `use crate::secrets::...` resolves to `.../src/secrets.rs`.
+        let src_root = source_path
+            .find("/src/")
+            .map(|idx| format!("{}/src", &source_path[..idx]))
+            .or_else(|| source_path.starts_with("src/").then(|| "src".to_string()));
+        if let Some(root) = src_root {
+            for caps in crate_use_re.captures_iter(source) {
+                let m = &caps[1];
+                try_candidates(&format!("{root}/{m}"), &[".rs", "/mod.rs"]);
+            }
         }
     }
 
@@ -844,6 +859,13 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
 
     if (lower.contains(".test.") || lower.contains(".spec.") || lower.contains("/__tests__/"))
         && !asks_about_tests
+    {
+        factor *= 0.72;
+    }
+
+    let asks_about_local_scripts =
+        q_lower.contains("local dev") || q_lower.contains("dev-tandem") || q_lower.contains("script");
+    if (lower.contains("/scripts/dev-") || lower.ends_with("/local-dev.ts")) && !asks_about_local_scripts
     {
         factor *= 0.72;
     }

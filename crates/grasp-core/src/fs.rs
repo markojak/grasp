@@ -346,7 +346,7 @@ impl RepoFilesystem {
         if self.is_hard_excluded(abs) {
             return Err("protected");
         }
-        if !self.policy.hidden && name.starts_with('.') {
+        if !self.policy.hidden && name.starts_with('.') && name != ".github" {
             return Err("hidden");
         }
         if !self.policy.include_sensitive && Self::is_sensitive_name(name) {
@@ -533,8 +533,18 @@ impl RepoFilesystem {
         }
     }
 
+    /// Read a snapshot for local symbol-lead extraction even after a wall-clock timeout set
+    /// the search cancellation flag (still enforces root confinement and sensitivity filters).
+    pub fn read_snapshot_for_leads(&self, rel: &str) -> SnapshotOutcome {
+        self.read_snapshot_inner(rel, true, true)
+    }
+
     pub fn read_snapshot(&self, rel: &str, reuse: bool) -> SnapshotOutcome {
-        if self.cancelled.load(Ordering::Relaxed) {
+        self.read_snapshot_inner(rel, reuse, false)
+    }
+
+    fn read_snapshot_inner(&self, rel: &str, reuse: bool, allow_cancelled: bool) -> SnapshotOutcome {
+        if !allow_cancelled && self.cancelled.load(Ordering::Relaxed) {
             return SnapshotOutcome::Issue("interrupted");
         }
         let Some((abs, norm)) = self.resolve_rel(rel) else {

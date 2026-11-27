@@ -1,20 +1,23 @@
+use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 80;
-const ELIDE_HEAD_LINES: usize = 55;
-const ELIDE_TAIL_LINES: usize = 15;
+const SIGNATURE_HEAD_LINES: usize = 18;
 
-/// Cap oversized excerpts to ~80 lines while centering on the highest-scoring declaration
-/// lead overlapping this block so the primary function signature and body survive elision.
+/// Cap oversized excerpts to ~80 lines using query- and symbol-aware windowing:
+/// preserves the opening signature + selects the highest query-matching interior window
+/// (or centers on the highest-scoring overlapping declaration) so critical logic like retry
+/// branches, redaction bodies, and env resolution survive elision.
 fn cap_excerpt_lines(
     path: &str,
     start_line: usize,
     end_line: usize,
     source: &str,
     leads: &[ReadingLead],
+    query_terms: &[QueryTerm],
 ) -> String {
     let raw_lines: Vec<&str> = source.split('\n').collect();
     let total = raw_lines.len();
@@ -22,7 +25,82 @@ fn cap_excerpt_lines(
         return source.to_string();
     }
 
-    // Find the highest-scoring lead overlapping [start_line, end_line].
+    // 1. Score every line against query terms so we locate where the query's actual logic lives.
+    let line_scores: Vec<f64> = raw_lines
+        .iter()
+        .map(|l| {
+            let lower = l.to_lowercase();
+            let mut sc = 0.0f64;
+            for qt in query_terms {
+                if qt.term.chars().count() >= 3 && lower.contains(&qt.term) {
+                    sc += qt.weight;
+                }
+            }
+            sc
+        })
+        .collect();
+
+    // 2. If there is a high-scoring interior window past the opening signature, preserve the
+    //    opening signature (first 18 lines) + the best 60-line query-matching interior window!
+    let head_lines = SIGNATURE_HEAD_LINES.min(total);
+    let body_budget = MAX_RENDERED_EXCERPT_LINES.saturating_sub(head_lines);
+    if total > head_lines + body_budget + 4 && !query_terms.is_empty() {
+        let mut best_start = head_lines;
+        let mut best_score = 0.0f64;
+        for cand_start in head_lines..=(total.saturating_sub(body_budget)) {
+            let cand_end = (cand_start + body_budget).min(total);
+            let mut sum = 0.0f64;
+            let mut distinct = 0usize;
+            for qt in query_terms {
+                if qt.term.chars().count() < 3 {
+                    continue;
+                }
+                if raw_lines[cand_start..cand_end]
+                    .iter()
+                    .any(|l| l.to_lowercase().contains(&qt.term))
+                {
+                    sum += qt.weight;
+                    distinct += 1;
+                }
+            }
+            let density: f64 = line_scores[cand_start..cand_end].iter().sum();
+            let score = sum * (1.0 + 0.30 * distinct.saturating_sub(1) as f64) + 0.15 * density;
+            if score > best_score {
+                best_score = score;
+                best_start = cand_start;
+            }
+        }
+        if best_score > 0.0 {
+            let best_end = (best_start + body_budget).min(total);
+            let mut out: Vec<String> = Vec::with_capacity(MAX_RENDERED_EXCERPT_LINES + 2);
+            for line in &raw_lines[..head_lines] {
+                out.push((*line).to_string());
+            }
+            if best_start > head_lines {
+                let om = best_start - head_lines;
+                let om_s = start_line + head_lines;
+                let om_e = start_line + best_start - 1;
+                out.push(format!(
+                    "... ({om} lines omitted: lines {om_s}-{om_e}; read {} for full block)",
+                    quote(path)
+                ));
+            }
+            for line in &raw_lines[best_start..best_end] {
+                out.push((*line).to_string());
+            }
+            if best_end < total {
+                let om = total - best_end;
+                let om_s = start_line + best_end;
+                out.push(format!(
+                    "... ({om} lines omitted: lines {om_s}-{end_line}; read {} for remaining lines)",
+                    quote(path)
+                ));
+            }
+            return out.join("\n");
+        }
+    }
+
+    // 3. Fallback: anchor on the highest-scoring overlapping declaration lead.
     let anchor_lead = leads
         .iter()
         .filter(|l| l.start_line <= end_line && l.end_line >= start_line)
@@ -35,9 +113,7 @@ fn cap_excerpt_lines(
 
     if let Some(lead) = anchor_lead {
         let rel_anchor = lead.start_line.saturating_sub(start_line);
-        // Only switch from head+tail to symbol-centered when the anchor is past line 25
-        // (i.e. inside the middle region that blind head+tail would otherwise cut!).
-        if rel_anchor >= 25 && rel_anchor < total {
+        if rel_anchor >= 20 && rel_anchor < total {
             let win_start = rel_anchor.saturating_sub(3);
             let win_end = (win_start + MAX_RENDERED_EXCERPT_LINES).min(total);
             let mut out: Vec<String> = Vec::with_capacity(MAX_RENDERED_EXCERPT_LINES + 2);
@@ -63,8 +139,8 @@ fn cap_excerpt_lines(
         }
     }
 
-    let head_end = ELIDE_HEAD_LINES.min(total);
-    let tail_start = total.saturating_sub(ELIDE_TAIL_LINES).max(head_end);
+    let head_end = 55usize.min(total);
+    let tail_start = total.saturating_sub(15).max(head_end);
     let omitted = tail_start.saturating_sub(head_end);
     if omitted < 5 {
         return source.to_string();
@@ -109,26 +185,112 @@ pub fn render_result_text(
         max_source_bytes
     };
 
+    let query_terms = extract_weighted_terms(&result.query);
     let cap_blocks = max_source_bytes > 0;
+    let rendered_per_file: Vec<Vec<(&crate::types::Excerpt, String)>> = result
+        .files
+        .iter()
+        .map(|file| {
+            file.excerpts
+                .iter()
+                .map(|ex| {
+                    let rendered_src = if cap_blocks {
+                        cap_excerpt_lines(
+                            &file.path,
+                            ex.start_line,
+                            ex.end_line,
+                            &ex.source,
+                            &file.leads,
+                            &query_terms,
+                        )
+                    } else {
+                        ex.source.clone()
+                    };
+                    (ex, rendered_src)
+                })
+                .collect()
+        })
+        .collect();
+
+    // Fair two-pass per-file source budget: Pass 1 gives every file with excerpts a guaranteed
+    // slice so early large files never starve later files (e.g. build-set.ts, main.rs); Pass 2
+    // distributes any remaining budget in rank order.
+    let files_with_excerpts = rendered_per_file
+        .iter()
+        .filter(|v| !v.is_empty())
+        .count()
+        .max(1);
+    let fair_quota = if remaining == usize::MAX {
+        usize::MAX
+    } else {
+        (remaining / files_with_excerpts).clamp(2_800, 6_500)
+    };
+
+    let mut kept_flags: Vec<Vec<bool>> = rendered_per_file
+        .iter()
+        .map(|v| vec![false; v.len()])
+        .collect();
+
+    // Pass 1: allocate up to `fair_quota` per file (always admitting at least 1 block if it fits
+    // within `remaining`, prioritizing blocks with highest query-term density).
+    for (fi, blocks) in rendered_per_file.iter().enumerate() {
+        let mut used_in_file = 0usize;
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        if cap_blocks && blocks.len() > 1 && !query_terms.is_empty() {
+            order.sort_by(|&a, &b| {
+                let score_blk = |idx: usize| -> f64 {
+                    let low = blocks[idx].1.to_lowercase();
+                    query_terms
+                        .iter()
+                        .filter(|qt| qt.term.chars().count() >= 3 && low.contains(&qt.term))
+                        .map(|qt| qt.weight)
+                        .sum()
+                };
+                score_blk(b)
+                    .partial_cmp(&score_blk(a))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        for bi in order {
+            let bytes = blocks[bi].1.len();
+            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {
+                kept_flags[fi][bi] = true;
+                used_in_file += bytes;
+                if remaining != usize::MAX {
+                    remaining -= bytes;
+                }
+            }
+        }
+    }
+
+    // Pass 2: fill any remaining budget in file rank order.
+    if remaining != usize::MAX && remaining > 0 {
+        for (fi, blocks) in rendered_per_file.iter().enumerate() {
+            for (bi, (_, src)) in blocks.iter().enumerate() {
+                if !kept_flags[fi][bi] && src.len() <= remaining {
+                    kept_flags[fi][bi] = true;
+                    remaining -= src.len();
+                }
+            }
+        }
+    }
+
     let mut prepared = Vec::with_capacity(result.files.len());
-    for file in &result.files {
+    for ((file, blocks), flags) in result
+        .files
+        .iter()
+        .zip(rendered_per_file)
+        .zip(kept_flags)
+    {
         let mut omitted = file.source_omitted;
-        let mut kept: Vec<(&crate::types::Excerpt, String)> = Vec::new();
-        for ex in &file.excerpts {
-            let rendered_src = if cap_blocks {
-                cap_excerpt_lines(&file.path, ex.start_line, ex.end_line, &ex.source, &file.leads)
+        let mut kept = Vec::new();
+        for (block, keep) in blocks.into_iter().zip(flags) {
+            if keep {
+                kept.push(block);
             } else {
-                ex.source.clone()
-            };
-            let bytes = rendered_src.len();
-            if bytes > remaining {
                 omitted = true;
-                continue;
             }
-            if remaining != usize::MAX {
-                remaining -= bytes;
-            }
-            kept.push((ex, rendered_src));
         }
         prepared.push((file, kept, omitted));
     }
@@ -203,6 +365,11 @@ pub fn render_result_text(
                 .into(),
         );
     }
+    if result.issues.iter().any(|i| i.kind == "timeout") {
+        lines.push(
+            "Hint: search reached --timeout; increase --timeout for fuller coverage.".into(),
+        );
+    }
     if let Some(err) = &result.provider_failure {
         lines.push(format!("Provider error: {}", quote(err)));
     }
@@ -271,10 +438,14 @@ pub fn render_result_text(
         ));
     }
 
-    lines.push(if no_locations {
-        "End file list.".into()
-    } else {
+    let any_locations = !no_locations
+        && prepared
+            .iter()
+            .any(|(file, _, omitted)| !file.leads.is_empty() || *omitted);
+    lines.push(if any_locations {
         "End file list. Declaration locations follow source.".into()
+    } else {
+        "End file list.".into()
     });
 
     for (file, excerpts, _) in &prepared {
@@ -574,12 +745,13 @@ mod tests {
                 source_byte_end: None,
                 score: 0.98,
             }],
+            &extract_weighted_terms("Where is target_redact_secret implemented?"),
         );
         assert!(
             centered.contains("target_redact_secret"),
             "symbol-centered elision must preserve middle high-scoring symbol:\n{centered}"
         );
-        assert!(centered.contains("lines omitted: lines 1-"));
+        assert!(centered.contains("lines omitted:"));
 
         let out = render_result_text(&res, 0, 700, false);
         assert!(out.len() <= 700);

@@ -181,6 +181,43 @@ where
         }
     }
 
+    let path_lower = snapshot.path.to_ascii_lowercase();
+    let is_test_file = path_lower.contains(".test.")
+        || path_lower.contains(".spec.")
+        || path_lower.contains("/__tests__/");
+    let asks_tests = query_mentions_tests(query);
+
+    // Filter out inline test modules (`mod tests`, `tests.*`) inside production source files
+    // when the user is not asking about tests so source budget goes to production logic.
+    let units: Vec<SourceUnit> = if !is_test_file && !asks_tests {
+        let filtered: Vec<SourceUnit> = units
+            .into_iter()
+            .filter(|u| {
+                let n = u.name.as_str();
+                !(n == "tests"
+                    || n.starts_with("tests.")
+                    || n.starts_with("tests::")
+                    || u.owner_headers.iter().any(|h| {
+                        lines
+                            .get(h.start_line.saturating_sub(1))
+                            .is_some_and(|l| l.contains("mod tests"))
+                    }))
+            })
+            .collect();
+        if filtered.is_empty() {
+            inspection
+                .units
+                .iter()
+                .filter(|u| !u.class_context)
+                .cloned()
+                .collect()
+        } else {
+            filtered
+        }
+    } else {
+        units
+    };
+
     let mut groups: Vec<Vec<SourceUnit>> = Vec::new();
     let mut pending: Vec<SourceUnit> = Vec::new();
     for u in &units {
@@ -198,11 +235,7 @@ where
 
     // For giant files (>3 declaration groups, e.g. 100 KB test suites), select only the highest
     // query-term-scoring declaration groups instead of sending 10-16 redundant model calls.
-    let path_lower = snapshot.path.to_ascii_lowercase();
-    let is_test_file = path_lower.contains(".test.")
-        || path_lower.contains(".spec.")
-        || path_lower.contains("/__tests__/");
-    let max_groups = if is_test_file && !query_mentions_tests(query) {
+    let max_groups = if is_test_file && !asks_tests {
         MAX_GROUPS_TEST_FILE
     } else {
         MAX_GROUPS_CODE_FILE
@@ -531,17 +564,21 @@ where
         let mut expanded_spans = partial_spans;
         for r in whole_ranges {
             let mut win = LineRange::new(
-                r.start_line.saturating_sub(3).max(1),
-                (r.end_line + 3).min(lines.len()),
+                r.start_line.saturating_sub(1).max(1),
+                (r.end_line + 1).min(lines.len()),
             );
             absorb_comments(&mut win, &inspection.comments, &non_blank_prefix);
             let (ws, we) = index.byte_span(win);
             expanded_spans.push(ByteSpan { start: ws, end: we });
         }
 
-        merge_spans(expanded_spans)
+        // Merge overlapping/adjacent spans, but avoid fusing two distinct blocks into a single
+        // mega-block > 65 lines so sibling functions (e.g. build_auth_headers + redact_text)
+        // stay separate and never get elided out of each other's middle!
+        let bounded_spans = merge_spans_bounded(expanded_spans, &index, 65);
+        bounded_spans
             .into_iter()
-            .map(|sp| {
+            .filter_map(|sp| {
                 let r = range_for_span(sp);
                 let partial = r.is_partial();
                 let mut start_line = r.start_line;
@@ -561,14 +598,17 @@ where
                     }
                     lines[start_line - 1..end_line].join("\n")
                 };
-                Excerpt {
+                if text.trim().is_empty() {
+                    return None;
+                }
+                Some(Excerpt {
                     start_line,
                     end_line,
                     source: text,
                     source_byte_start: r.source_byte_start,
                     source_byte_end: r.source_byte_end,
                     partial,
-                }
+                })
             })
             .collect()
     };
@@ -623,6 +663,37 @@ where
             .collect(),
         provider_failure,
     }
+}
+
+fn merge_spans_bounded(
+    mut spans: Vec<ByteSpan>,
+    index: &LineIndex,
+    max_merged_lines: usize,
+) -> Vec<ByteSpan> {
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut out: Vec<ByteSpan> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if let Some(last) = out.last_mut() {
+            if sp.start < last.end {
+                // Strictly overlapping: always merge to avoid duplicating lines.
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+            if sp.start == last.end {
+                let start_l = index.line_at_byte(last.start);
+                let end_l = index.line_at_byte(sp.end.saturating_sub(1).max(last.start));
+                if end_l.saturating_sub(start_l) < max_merged_lines {
+                    last.end = sp.end;
+                    continue;
+                }
+            }
+        }
+        out.push(sp);
+    }
+    out
 }
 
 fn build_non_blank_prefix(lines: &[&str]) -> Vec<usize> {

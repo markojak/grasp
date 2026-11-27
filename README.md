@@ -208,9 +208,9 @@ default_profile_name = "internal-{model}"
 
 ## Exit Codes
 
-- `0`: Complete search (or bounded by explicit `--max-requests` / byte caps)
-- `1`: Fatal CLI, configuration, authentication, or offline-endpoint error
-- `2`: Incomplete search due to operational issues (unreadable files, transient provider errors)
+- `0`: Complete search
+- `1`: Fatal CLI, configuration, authentication, invalid-root, or offline-endpoint error
+- `2`: Incomplete search returning partial results (`--timeout`, `--max-requests`, unreadable files, or transient provider errors)
 - `130`: Interrupted (`SIGINT`)
 
 ## License
