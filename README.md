@@ -18,8 +18,8 @@ Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **semantic co
 
 <table>
 <tr>
-<td><img src="assets/claims/cost.gif" alt="Same 9/9 pass rate; total cost 34% lower than Explore subagents with Claude Sonnet 5.5 and 22% lower with GPT-5.6-Sol"></td>
-<td><img src="assets/claims/lift.gif" alt="Claude Haiku 4.5 went from 4/9 to 5/9 tasks and GPT-5.6-Luna from 8/9 to 9/9 with grasp"></td>
+<td><img src="assets/claims/tokens.gif" alt="Same tasks, fewer tokens: Claude Sonnet 5.5 used 25% fewer tokens and GPT-5.6-Sol 18% fewer than with Explore subagents; 9 of 9 tasks passed either way"></td>
+<td><img src="assets/claims/smaller-models.gif" alt="Smaller models do better: Claude Haiku 4.5 went from 4/9 to 5/9 tasks with 32% fewer tokens, GPT-5.6-Luna from 8/9 to 9/9"></td>
 </tr>
 </table>
 
