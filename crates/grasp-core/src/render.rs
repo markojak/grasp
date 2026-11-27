@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 28_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 24_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -394,6 +394,12 @@ pub fn render_result_text(
                     };
                     let export_bonus = if looks_like_exported_entry(src) {
                         5.0
+                    } else if src.lines().count() <= 24
+                        && (src.contains("pub struct ")
+                            || src.contains("export interface ")
+                            || src.contains("export type "))
+                    {
+                        4.0
                     } else {
                         0.0
                     };
@@ -733,27 +739,42 @@ pub fn render_result_text(
             ));
             let fence = safe_fence(rendered_src);
             lines.push(fence.clone());
+            let enclosing_decl = if ex.partial && !has_inline_omission {
+                file.leads
+                    .iter()
+                    .find(|l| l.start_line <= ex.start_line && l.end_line >= ex.end_line && (l.start_line < ex.start_line || l.end_line > ex.end_line))
+            } else {
+                None
+            };
+            if let Some(decl) = enclosing_decl
+                && ex.start_line > decl.start_line
+            {
+                lines.push(format!(
+                    "... (lines {}-{} omitted above; partial excerpt of {}@{}-{})",
+                    decl.start_line,
+                    ex.start_line - 1,
+                    inline_label(&decl.name),
+                    decl.start_line,
+                    decl.end_line
+                ));
+            }
             for l in rendered_src.split('\n') {
                 lines.push(l.to_string());
             }
             if ex.partial && !has_inline_omission {
-                // If this partial excerpt cuts inside a larger known declaration (e.g. a
-                // 2,000-line function), report the declaration's full span and remaining range.
-                let enclosing = file
-                    .leads
-                    .iter()
-                    .find(|l| l.start_line <= ex.start_line && l.end_line > ex.end_line);
-                if let Some(decl) = enclosing {
-                    let rem_start = ex.end_line + 1;
-                    lines.push(format!(
-                        "... (partial excerpt of {}@{}-{}; read {} lines {}-{} for remaining lines)",
-                        inline_label(&decl.name),
-                        decl.start_line,
-                        decl.end_line,
-                        quote(&file.path),
-                        rem_start,
-                        decl.end_line
-                    ));
+                if let Some(decl) = enclosing_decl {
+                    if ex.end_line < decl.end_line {
+                        let rem_start = ex.end_line + 1;
+                        lines.push(format!(
+                            "... (lines {}-{} omitted below; read {} for full {}@{}-{})",
+                            rem_start,
+                            decl.end_line,
+                            quote(&file.path),
+                            inline_label(&decl.name),
+                            decl.start_line,
+                            decl.end_line
+                        ));
+                    }
                 } else {
                     lines.push(format!(
                         "... (partial excerpt; read {} around lines {}-{} for full context)",

@@ -32,22 +32,22 @@ use tokio::task::JoinSet;
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
 const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 1_650;
-const DIR_CONTENT_BUDGET_BYTES: usize = 2_000;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 1_250;
+const DIR_CONTENT_BUDGET_BYTES: usize = 1_800;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
-// Hybrid discovery & deep-selection bounds calibrated for multi-thousand-file monorepos.
-const HYBRID_FILE_SEEDS: usize = 32;
-const HYBRID_CONCEPTUAL_DIRS: usize = 10;
-const HYBRID_REV_CALLER_CAP: usize = 8;
-const HYBRID_OUTGOING_IMPORT_CAP: usize = 8;
-const HYBRID_PKG_SIBLING_CAP: usize = 6;
-const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 6;
+// Hybrid discovery & deep-selection bounds calibrated for fast (<15s) high-precision retrieval.
+const HYBRID_FILE_SEEDS: usize = 24;
+const HYBRID_CONCEPTUAL_DIRS: usize = 8;
+const HYBRID_REV_CALLER_CAP: usize = 5;
+const HYBRID_OUTGOING_IMPORT_CAP: usize = 5;
+const HYBRID_PKG_SIBLING_CAP: usize = 4;
+const MAX_ASSESS_FILES: usize = 8;
+const MAX_DEEP_SELECT_FILES: usize = 5;
 const MAX_FOLLOWUP_FILES: usize = 1;
-const MAX_PRE_RANK_CANDIDATES: usize = 20;
-const MAX_RETURNED_FILES: usize = 13;
-const ASSESS_BATCH_SIZE: usize = 6;
+const MAX_PRE_RANK_CANDIDATES: usize = 16;
+const MAX_RETURNED_FILES: usize = 12;
+const ASSESS_BATCH_SIZE: usize = 8;
 const MAX_FILES_PRIMARY_PKG: usize = 5;
 const MAX_FILES_SECONDARY_PKG: usize = 3;
 
@@ -564,7 +564,7 @@ where
                     &scored_file_paths,
                     &plan.all_eligible_paths,
                     &options.query,
-                    8,
+                    6,
                 );
                 for peer in sym_peers {
                     if scored_file_paths.insert(peer.clone()) {
@@ -608,7 +608,8 @@ where
                     }
                 }
 
-                // Score newly discovered import/conceptual neighbor files in one compact pass.
+                // Score newly discovered import/symbol-peer neighbor files in one fast wave (cap 10).
+                extra_paths.truncate(10);
                 if !extra_paths.is_empty() && !stop && !cancelled.load(Ordering::Relaxed) {
                     let neighbor_snaps: Vec<Snapshot> = extra_paths
                         .into_par_iter()
@@ -1511,7 +1512,7 @@ where
                 let eval = evaluator.clone();
                 let repo_ref = repo.clone();
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank < 2 { 5 } else { 2 })
+                    Some(if rank < 2 { 2 } else { 1 })
                 } else {
                     None
                 };
@@ -2438,6 +2439,43 @@ fn promote_intra_file_call_graph(
             active_text.push_str(&file_lines[lo..hi].join("\n"));
             promoted.push((name, s, e, callee_score));
         }
+    }
+
+    // Pass A2: promote up to 2 compact (<= 22-line) domain schema types (`pub struct`,
+    // `export interface`, `export type`) directly referenced in kept function signatures/bodies
+    // (e.g. `CacheNamespace`, `CachedEntry`, `TraceEntry`, `GateConfig`).
+    let mut schema_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+    for (name, &(s, e)) in &decls {
+        if overlaps_existing(&fe.excerpts, s, e)
+            || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
+        {
+            continue;
+        }
+        let span_lines = e.saturating_sub(s) + 1;
+        if !(3..=24).contains(&span_lines) {
+            continue;
+        }
+        let lo = s.saturating_sub(1).min(file_lines.len());
+        let hi = e.min(file_lines.len());
+        let body = file_lines[lo..hi].join("\n");
+        let is_schema = body.contains("pub struct ")
+            || body.contains("export interface ")
+            || body.contains("export type ");
+        if !is_schema || body.contains("#[arg(") {
+            continue;
+        }
+        let sn = short_name(name);
+        if sn.len() < 5 {
+            continue;
+        }
+        let refs = active_text.matches(sn.as_str()).count();
+        if refs > 0 {
+            schema_hits.push((name.clone(), s, e, refs));
+        }
+    }
+    schema_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+    for (name, s, e, _) in schema_hits.into_iter().take(2) {
+        promoted.push((name, s, e, 0.91));
     }
 
     // Pass B: promote same-file callers of selected symbols AND functions calling exported
