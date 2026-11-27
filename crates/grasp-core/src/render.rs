@@ -61,9 +61,8 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
     if has_fn {
         return false;
     }
-    // Compact (<= 30 line) public domain structs/interfaces/types (e.g. CachedEntry,
-    // CacheNamespace, TraceEntry, GateConfig) carry critical schema facts; only treat
-    // oversized (> 30 line) type/const/enum blocks as boilerplate.
+    // Compact (<= 30 line) public domain structs/interfaces/types carry critical schema
+    // contracts; only treat oversized (> 30 line) type/const/enum blocks as boilerplate.
     let is_compact_pub_schema = line_cnt <= 30
         && (trimmed.contains("pub struct ")
             || trimmed.contains("pub enum ")
