@@ -90,7 +90,10 @@ where
     let prompt_mode = profile.prompt_mode;
     let strategy = profile.strategy;
     let model = profile.model.clone();
-    let fanout = profile.max_concurrency.clamp(1, 16);
+    let fanout = profile
+        .max_concurrency
+        .clamp(1, 16)
+        .min(evaluator.max_requests().max(1));
 
     let mut issues: BTreeMap<String, usize> = BTreeMap::new();
     let mut provider_failure: Option<String> = None;
@@ -1608,13 +1611,43 @@ where
     }
 
     // Prune weak tail files with zero excerpts when strong evidence already exists,
+    // never pruning files whose filename stem directly matches a query term (e.g. secrets.rs),
     // and cap total returned files to keep parent-agent context focused.
+    let tail_terms = extract_weighted_terms(&options.query);
+    let stem_matches_query = |path: &str| -> bool {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if stem.len() < 4 {
+            return false;
+        }
+        let stem_prefix = if stem.is_ascii() && stem.len() >= 5 {
+            &stem[..5]
+        } else {
+            stem.as_str()
+        };
+        tail_terms.iter().any(|qt| {
+            qt.term.len() >= 4
+                && (stem.contains(&qt.term)
+                    || qt.term.contains(&stem)
+                    || (qt.term.is_ascii()
+                        && qt.term.len() >= 5
+                        && stem_prefix.len() >= 5
+                        && qt.term.starts_with(stem_prefix)))
+        })
+    };
     let tail_keep_threshold = (thresholds.source_display + 0.02).min(0.95);
     let strong_excerpt_files = final_files.iter().filter(|f| !f.excerpts.is_empty()).count();
     if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 4 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
-            if idx < 6 || !f.excerpts.is_empty() || f.score >= tail_keep_threshold {
+            if idx < 6
+                || !f.excerpts.is_empty()
+                || f.score >= tail_keep_threshold
+                || stem_matches_query(&f.path)
+            {
                 kept.push(f);
             }
         }
@@ -1659,16 +1692,32 @@ where
                     let u_lower = u.name.to_lowercase();
                     let bonus: f64 = query_terms
                         .iter()
-                        .filter(|qt| qt.term.chars().count() >= 3 && u_lower.contains(&qt.term))
-                        .map(|qt| qt.weight * 0.1)
+                        .filter(|qt| {
+                            if qt.term.chars().count() < 3 {
+                                return false;
+                            }
+                            if u_lower.contains(&qt.term) {
+                                return true;
+                            }
+                            qt.term.is_ascii()
+                                && qt.term.len() >= 5
+                                && u_lower.contains(&qt.term[..5])
+                        })
+                        .map(|qt| qt.weight * 0.14)
                         .sum();
+                    // Deprioritize ALL_CAPS constants so functions/methods surface first on timeout/locations-only files.
+                    let is_all_caps = u.name.chars().any(|c| c.is_ascii_alphabetic())
+                        && u.name
+                            .chars()
+                            .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase());
+                    let const_pen = if is_all_caps && bonus == 0.0 { -0.25 } else { 0.0 };
                     crate::types::ReadingLead {
                         name: u.name,
                         start_line: u.range.start_line,
                         end_line: u.range.end_line,
                         source_byte_start: u.partial.then_some(u.source_byte_start),
                         source_byte_end: u.partial.then_some(u.source_byte_end),
-                        score: (fe.score * 0.7 + bonus).min(0.99),
+                        score: (fe.score * 0.7 + bonus + const_pen).clamp(0.05, 0.99),
                     }
                 })
                 .collect();

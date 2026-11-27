@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const SOURCE_UNIT_BYTES: usize = 12_000;
 pub const WHOLE_FILE_CONTEXT_BYTES: usize = 12_000;
 pub const SOURCE_BATCH_LIMIT: usize = 24;
-const MAX_GROUPS_CODE_FILE: usize = 3;
+const MAX_GROUPS_CODE_FILE: usize = 4;
 const MAX_GROUPS_TEST_FILE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -242,20 +242,35 @@ where
     };
     if groups.len() > max_groups {
         let terms = extract_weighted_terms(query);
-        let group_matches: Vec<(usize, Vec<usize>, Vec<SourceUnit>)> = groups
+        let group_matches: Vec<(usize, Vec<usize>, f64, Vec<SourceUnit>)> = groups
             .into_iter()
             .enumerate()
             .map(|(idx, grp)| {
                 let start = grp[0].source_byte_start;
                 let end = grp.last().map(|u| u.source_byte_end).unwrap_or(start);
-                let chunk_lower = source.get(start..end).unwrap_or("").to_lowercase();
+                let chunk = source.get(start..end).unwrap_or("");
+                let chunk_lower = chunk.to_lowercase();
                 let mut matched = Vec::new();
                 for (ti, qt) in terms.iter().enumerate() {
-                    if chunk_lower.contains(&qt.term) {
+                    let stem = if qt.term.is_ascii() && qt.term.len() >= 5 {
+                        &qt.term[..5]
+                    } else {
+                        qt.term.as_str()
+                    };
+                    if chunk_lower.contains(&qt.term) || (stem.len() >= 5 && chunk_lower.contains(stem)) {
                         matched.push(ti);
                     }
                 }
-                (idx, matched, grp)
+                // Favor executable logic groups (functions/methods) over pure struct/enum/const
+                // definitions so core handlers beat clap/config boilerplate.
+                let has_fn = chunk.contains("fn ")
+                    || chunk.contains("function ")
+                    || chunk.contains("async ")
+                    || chunk.contains("def ")
+                    || chunk.contains("func ")
+                    || chunk.contains("=>");
+                let kind_mult = if has_fn { 1.0 } else { 0.55 };
+                (idx, matched, kind_mult, grp)
             })
             .collect();
 
@@ -269,7 +284,7 @@ where
         for _ in 0..max_groups {
             let mut best_pos: Option<usize> = None;
             let mut best_gain = -1.0f64;
-            for (pos, (_, matched, _)) in group_matches.iter().enumerate() {
+            for (pos, (_, matched, kind_mult, _)) in group_matches.iter().enumerate() {
                 if used[pos] {
                     continue;
                 }
@@ -283,7 +298,7 @@ where
                         gain += terms[ti].weight * 0.25;
                     }
                 }
-                gain *= 1.0 + 0.20 * new_terms.saturating_sub(1) as f64;
+                gain *= (1.0 + 0.20 * new_terms.saturating_sub(1) as f64) * *kind_mult;
                 if gain > best_gain {
                     best_gain = gain;
                     best_pos = Some(pos);
@@ -303,7 +318,7 @@ where
         groups = group_matches
             .into_iter()
             .enumerate()
-            .filter_map(|(pos, (_, _, grp))| picked_set.contains(&pos).then_some(grp))
+            .filter_map(|(pos, (_, _, _, grp))| picked_set.contains(&pos).then_some(grp))
             .collect();
     }
 
@@ -561,11 +576,14 @@ where
             }
         }
 
+        // Avoid padding across sibling function boundaries when multiple ranges exist so
+        // adjacent declarations (e.g. build_auth_headers + redact_text) stay separate clean blocks.
+        let pad = if whole_ranges.len() > 1 { 0 } else { 1 };
         let mut expanded_spans = partial_spans;
         for r in whole_ranges {
             let mut win = LineRange::new(
-                r.start_line.saturating_sub(1).max(1),
-                (r.end_line + 1).min(lines.len()),
+                r.start_line.saturating_sub(pad).max(1),
+                (r.end_line + pad).min(lines.len()),
             );
             absorb_comments(&mut win, &inspection.comments, &non_blank_prefix);
             let (ws, we) = index.byte_span(win);

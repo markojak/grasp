@@ -150,6 +150,7 @@ impl PolicyArgs {
     name = "grasp",
     version,
     about = "Semantic code retrieval powered by a System 1 or OpenAI-compatible decision model",
+    after_help = "Exit codes:\n  0    Complete search\n  1    Fatal CLI, config, auth, invalid-root, or offline-endpoint error\n  2    Incomplete search returning partial results (--timeout, --max-requests, or operational issues)\n  130  Interrupted (SIGINT)",
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
@@ -587,14 +588,17 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         None => None,
     };
 
-    let evaluator = Arc::new(Evaluator::new(
-        profile_name,
-        profile,
-        policy_version,
-        backend,
-        cache,
-        trace,
-    ));
+    let evaluator = Arc::new(
+        Evaluator::new(
+            profile_name,
+            profile,
+            policy_version,
+            backend,
+            cache,
+            trace,
+        )
+        .with_max_requests(cli.max_requests.max(1)),
+    );
 
     let is_tty = std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()
@@ -751,17 +755,20 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         let _ = std::io::stderr().flush();
     }
 
-    match cli.format {
-        OutputFormat::Json => println!("{}", render_result_json(&result)?),
-        OutputFormat::Text => print!(
-            "{}",
-            render_result_text(
-                &result,
-                cli.max_source_bytes,
-                cli.max_output_bytes,
-                cli.no_locations,
-            )
+    let output_text = match cli.format {
+        OutputFormat::Json => format!("{}\n", render_result_json(&result)?),
+        OutputFormat::Text => render_result_text(
+            &result,
+            cli.max_source_bytes,
+            cli.max_output_bytes,
+            cli.no_locations,
         ),
+    };
+    if let Err(err) = std::io::stdout().write_all(output_text.as_bytes()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Err(err.into());
     }
 
     let has_incomplete_issue = result

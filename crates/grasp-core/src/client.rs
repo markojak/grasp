@@ -846,6 +846,7 @@ pub struct Evaluator {
     output_tokens: AtomicU64,
     server_ms: AtomicU64,
     phase: std::sync::atomic::AtomicU8,
+    max_requests: usize,
 }
 
 pub const PHASE_INDEXING: u8 = 0;
@@ -889,7 +890,17 @@ impl Evaluator {
             output_tokens: AtomicU64::new(0),
             server_ms: AtomicU64::new(0),
             phase: std::sync::atomic::AtomicU8::new(PHASE_INDEXING),
+            max_requests: 1_000,
         }
+    }
+
+    pub fn with_max_requests(mut self, max_requests: usize) -> Self {
+        self.max_requests = max_requests.max(1);
+        self
+    }
+
+    pub fn max_requests(&self) -> usize {
+        self.max_requests
     }
 
     pub fn set_phase(&self, phase: u8) {

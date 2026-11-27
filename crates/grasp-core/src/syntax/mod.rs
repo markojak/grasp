@@ -546,13 +546,29 @@ pub fn build_file_preview(
     }
 }
 
+fn token_matches_stem(seg: &str, query_tokens: &HashSet<String>) -> bool {
+    if seg.len() < 3 {
+        return false;
+    }
+    if query_tokens.contains(seg) {
+        return true;
+    }
+    if seg.len() >= 5 {
+        let prefix = &seg[..5];
+        return query_tokens
+            .iter()
+            .any(|q| q.len() >= 5 && q.starts_with(prefix));
+    }
+    false
+}
+
 fn unit_matches_query(unit_name: &str, query_tokens: &HashSet<String>) -> bool {
     if query_tokens.is_empty() {
         return false;
     }
     let lower = unit_name.to_ascii_lowercase();
     for segment in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if segment.len() >= 3 && query_tokens.contains(segment) {
+        if token_matches_stem(segment, query_tokens) {
             return true;
         }
     }
@@ -560,7 +576,7 @@ fn unit_matches_query(unit_name: &str, query_tokens: &HashSet<String>) -> bool {
     let mut word = String::new();
     for ch in unit_name.chars() {
         if ch.is_uppercase() && !word.is_empty() {
-            if word.len() >= 3 && query_tokens.contains(&word.to_ascii_lowercase()) {
+            if token_matches_stem(&word.to_ascii_lowercase(), query_tokens) {
                 return true;
             }
             word.clear();
@@ -568,13 +584,13 @@ fn unit_matches_query(unit_name: &str, query_tokens: &HashSet<String>) -> bool {
         if ch.is_ascii_alphanumeric() {
             word.push(ch);
         } else if !word.is_empty() {
-            if word.len() >= 3 && query_tokens.contains(&word.to_ascii_lowercase()) {
+            if token_matches_stem(&word.to_ascii_lowercase(), query_tokens) {
                 return true;
             }
             word.clear();
         }
     }
-    word.len() >= 3 && query_tokens.contains(&word.to_ascii_lowercase())
+    token_matches_stem(&word.to_ascii_lowercase(), query_tokens)
 }
 
 #[cfg(any(

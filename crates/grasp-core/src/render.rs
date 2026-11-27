@@ -4,13 +4,50 @@ use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatu
 
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
-const MAX_RENDERED_EXCERPT_LINES: usize = 80;
-const SIGNATURE_HEAD_LINES: usize = 18;
+const MAX_RENDERED_EXCERPT_LINES: usize = 72;
+const SIGNATURE_HEAD_LINES: usize = 16;
 
-/// Cap oversized excerpts to ~80 lines using query- and symbol-aware windowing:
+fn term_stem(term: &str) -> &str {
+    if term.is_ascii() && term.len() >= 5 {
+        &term[..5]
+    } else {
+        term
+    }
+}
+
+fn line_matches_term(line_lower: &str, qt: &QueryTerm) -> bool {
+    if qt.term.chars().count() < 3 {
+        return false;
+    }
+    if line_lower.contains(&qt.term) {
+        return true;
+    }
+    let st = term_stem(&qt.term);
+    st.len() >= 5 && line_lower.contains(st)
+}
+
+fn looks_like_boilerplate_block(src: &str) -> bool {
+    let has_fn = src.contains("fn ")
+        || src.contains("function ")
+        || src.contains("async ")
+        || src.contains("def ")
+        || src.contains("func ")
+        || src.contains("=>");
+    if has_fn {
+        return false;
+    }
+    src.contains("struct ")
+        || src.contains("enum ")
+        || src.contains("#[arg(")
+        || src.contains("interface ")
+        || src.contains("type ")
+        || src.contains("const ")
+}
+
+/// Cap oversized excerpts to ~72 lines using query- and symbol-aware windowing:
 /// preserves the opening signature + selects the highest query-matching interior window
-/// (or centers on the highest-scoring overlapping declaration) so critical logic like retry
-/// branches, redaction bodies, and env resolution survive elision.
+/// (matching both exact terms and 5-char stems like `retry`/`retries`, `redact`/`redaction`)
+/// so critical logic like retry branches, redaction bodies, and env resolution survive elision.
 fn cap_excerpt_lines(
     path: &str,
     start_line: usize,
@@ -25,14 +62,15 @@ fn cap_excerpt_lines(
         return source.to_string();
     }
 
-    // 1. Score every line against query terms so we locate where the query's actual logic lives.
-    let line_scores: Vec<f64> = raw_lines
+    let lower_lines: Vec<String> = raw_lines.iter().map(|l| l.to_lowercase()).collect();
+
+    // 1. Score every line against query terms + 5-char stems.
+    let line_scores: Vec<f64> = lower_lines
         .iter()
-        .map(|l| {
-            let lower = l.to_lowercase();
+        .map(|lower| {
             let mut sc = 0.0f64;
             for qt in query_terms {
-                if qt.term.chars().count() >= 3 && lower.contains(&qt.term) {
+                if line_matches_term(lower, qt) {
                     sc += qt.weight;
                 }
             }
@@ -40,8 +78,7 @@ fn cap_excerpt_lines(
         })
         .collect();
 
-    // 2. If there is a high-scoring interior window past the opening signature, preserve the
-    //    opening signature (first 18 lines) + the best 60-line query-matching interior window!
+    // 2. Preserve the opening signature + pick the highest query-matching interior window.
     let head_lines = SIGNATURE_HEAD_LINES.min(total);
     let body_budget = MAX_RENDERED_EXCERPT_LINES.saturating_sub(head_lines);
     if total > head_lines + body_budget + 4 && !query_terms.is_empty() {
@@ -55,9 +92,9 @@ fn cap_excerpt_lines(
                 if qt.term.chars().count() < 3 {
                     continue;
                 }
-                if raw_lines[cand_start..cand_end]
+                if lower_lines[cand_start..cand_end]
                     .iter()
-                    .any(|l| l.to_lowercase().contains(&qt.term))
+                    .any(|l| line_matches_term(l, qt))
                 {
                     sum += qt.weight;
                     distinct += 1;
@@ -231,30 +268,54 @@ pub fn render_result_text(
         .map(|v| vec![false; v.len()])
         .collect();
 
-    // Pass 1: allocate up to `fair_quota` per file (always admitting at least 1 block if it fits
-    // within `remaining`, prioritizing blocks with highest query-term density).
+    // Pass 1: allocate up to `fair_quota` per file, prioritizing executable functions with the
+    // highest model lead scores + query-term hits ahead of struct/arg/default boilerplate so
+    // core methods (e.g. post_json, redact_text, main, resolve_profile) always survive the cap!
     for (fi, blocks) in rendered_per_file.iter().enumerate() {
+        let file = &result.files[fi];
         let mut used_in_file = 0usize;
         let mut order: Vec<usize> = (0..blocks.len()).collect();
-        if cap_blocks && blocks.len() > 1 && !query_terms.is_empty() {
-            order.sort_by(|&a, &b| {
-                let score_blk = |idx: usize| -> f64 {
-                    let low = blocks[idx].1.to_lowercase();
-                    query_terms
-                        .iter()
-                        .filter(|qt| qt.term.chars().count() >= 3 && low.contains(&qt.term))
-                        .map(|qt| qt.weight)
-                        .sum()
+        if cap_blocks && blocks.len() > 1 {
+            let score_blk = |idx: usize| -> f64 {
+                let (ex, src) = &blocks[idx];
+                let lead_score = file
+                    .leads
+                    .iter()
+                    .filter(|l| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                    .map(|l| l.score)
+                    .fold(0.0f64, f64::max);
+                let low = src.to_lowercase();
+                let q_hits: f64 = query_terms
+                    .iter()
+                    .filter(|qt| line_matches_term(&low, qt))
+                    .map(|qt| qt.weight)
+                    .sum();
+                let bp_mult = if looks_like_boilerplate_block(src) {
+                    0.42
+                } else {
+                    1.0
                 };
+                (lead_score * 10.0 + q_hits) * bp_mult
+            };
+            order.sort_by(|&a, &b| {
                 score_blk(b)
                     .partial_cmp(&score_blk(a))
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.cmp(&b))
             });
         }
+        // Allow up to 1.4x fair_quota in Pass 1 if a file has high-scoring executable blocks
+        // (prevents dropping a 3.5 KB `post_json` right after a 3.2 KB `build_auth_headers`).
+        let soft_cap = if fair_quota == usize::MAX {
+            usize::MAX
+        } else {
+            fair_quota.saturating_mul(7) / 5
+        };
         for bi in order {
             let bytes = blocks[bi].1.len();
-            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {
+            let is_bp = looks_like_boilerplate_block(&blocks[bi].1);
+            let limit = if is_bp { fair_quota } else { soft_cap };
+            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= limit) {
                 kept_flags[fi][bi] = true;
                 used_in_file += bytes;
                 if remaining != usize::MAX {
@@ -264,13 +325,18 @@ pub fn render_result_text(
         }
     }
 
-    // Pass 2: fill any remaining budget in file rank order.
+    // Pass 2: fill any remaining budget prioritizing executable function blocks first, then boilerplate.
     if remaining != usize::MAX && remaining > 0 {
-        for (fi, blocks) in rendered_per_file.iter().enumerate() {
-            for (bi, (_, src)) in blocks.iter().enumerate() {
-                if !kept_flags[fi][bi] && src.len() <= remaining {
-                    kept_flags[fi][bi] = true;
-                    remaining -= src.len();
+        for pass_boilerplate in [false, true] {
+            for (fi, blocks) in rendered_per_file.iter().enumerate() {
+                for (bi, (_, src)) in blocks.iter().enumerate() {
+                    if !kept_flags[fi][bi]
+                        && looks_like_boilerplate_block(src) == pass_boilerplate
+                        && src.len() <= remaining
+                    {
+                        kept_flags[fi][bi] = true;
+                        remaining -= src.len();
+                    }
                 }
             }
         }
@@ -298,10 +364,22 @@ pub fn render_result_text(
     let omitted_count = prepared.iter().filter(|(_, _, om)| *om).count();
     let mut lines: Vec<String> = Vec::new();
 
+    let any_excerpts = prepared.iter().any(|(_, ex, _)| !ex.is_empty());
+    let unit_noun = if result.status != RetrievalStatus::Complete && !any_excerpts {
+        if prepared.len() == 1 {
+            "candidate lead"
+        } else {
+            "candidate leads"
+        }
+    } else if prepared.len() == 1 {
+        "relevant file"
+    } else {
+        "relevant files"
+    };
     lines.push(format!(
-        "grasp: {} relevant {}{}.",
+        "grasp: {} {}{}.",
         prepared.len(),
-        if prepared.len() == 1 { "file" } else { "files" },
+        unit_noun,
         if result.status != RetrievalStatus::Complete {
             "; discovery incomplete"
         } else {
