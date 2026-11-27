@@ -279,9 +279,8 @@ pub fn build_hybrid_plan(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    // Pass 2 (parallel Tree-sitter symbol bonus on top 120 lexical candidates; re-reads only top 120).
-    // When the query asks about deployment/CI/staging/workflows, also carry up to 8 matching
-    // workflow/wrangler files from beyond index 120 so YAML length never drops CI pipelines.
+    // Drop near-zero lexical noise tails (< 12% of the best BM25 score) once at least 8
+    // genuine matches exist so medium repos don't burn model calls on unrelated files.
     let q_low_seeds = query.to_ascii_lowercase();
     let asks_deploy_ci = q_low_seeds.contains("deploy")
         || q_low_seeds.contains("staging")
@@ -290,6 +289,38 @@ pub fn build_hybrid_plan(
         || q_low_seeds.contains("branch")
         || q_low_seeds.contains("pipeline")
         || q_low_seeds.contains("wrangler");
+    if scored.len() > 8 {
+        let best_bm25 = scored[0].0;
+        if best_bm25 > 0.0 {
+            let floor = best_bm25 * 0.12;
+            let keep = scored
+                .iter()
+                .take_while(|(sc, _)| *sc >= floor)
+                .count()
+                .max(8);
+            if keep < scored.len() {
+                if asks_deploy_ci {
+                    let tail = scored.split_off(keep);
+                    for (sc, p) in tail {
+                        let pl = p.to_ascii_lowercase();
+                        if sc > 0.0
+                            && (pl.starts_with(".github/workflows/")
+                                || pl.ends_with("/wrangler.jsonc")
+                                || pl.ends_with("/wrangler.toml"))
+                        {
+                            scored.push((sc, p));
+                        }
+                    }
+                } else {
+                    scored.truncate(keep);
+                }
+            }
+        }
+    }
+
+    // Pass 2 (parallel Tree-sitter symbol bonus on top 120 lexical candidates; re-reads only top 120).
+    // When the query asks about deployment/CI/staging/workflows, also carry up to 12 matching
+    // workflow/wrangler files from beyond index 120 so YAML length never drops CI pipelines.
 
     let rerank_n = scored.len().min(120);
     let mut top_slice: Vec<(f64, String)> = scored.drain(..rerank_n).collect();
