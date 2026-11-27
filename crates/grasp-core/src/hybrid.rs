@@ -334,15 +334,36 @@ pub fn build_hybrid_plan(
     let max_non_code_seeds = (max_file_seeds / 6).max(3);
 
     if asks_deploy_ci {
-        let mut wf_picked = 0usize;
+        // Rank CI/deploy workflow files by distinct query-term coverage so multi-facet
+        // workflows (e.g. build + publish + staging + branch) beat single-word repetitions.
+        let mut deploy_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
         let mut rest = Vec::with_capacity(reranked.len());
         for seed in reranked {
             let p_low = seed.snapshot.path.to_ascii_lowercase();
             let is_deploy_cfg = p_low.starts_with(".github/workflows/")
                 || p_low.ends_with("/wrangler.jsonc")
                 || p_low.ends_with("/wrangler.toml");
-            if is_deploy_cfg && wf_picked < 3 && file_seeds.len() < max_file_seeds {
-                wf_picked += 1;
+            if is_deploy_cfg {
+                let body_low = seed.snapshot.source.to_ascii_lowercase();
+                let distinct = terms
+                    .iter()
+                    .filter(|qt| {
+                        qt.term.len() >= 3
+                            && (p_low.contains(&qt.term) || body_low.contains(&qt.term))
+                    })
+                    .count();
+                deploy_cands.push((distinct, seed.score, seed));
+            } else {
+                rest.push(seed);
+            }
+        }
+        deploy_cands.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.snapshot.path.cmp(&b.2.snapshot.path))
+        });
+        for (idx, (_, _, seed)) in deploy_cands.into_iter().enumerate() {
+            if idx < 4 && file_seeds.len() < max_file_seeds {
                 *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
                 covered_packages.insert(package_prefix(&seed.snapshot.path));
                 file_seeds.push(seed);
@@ -655,12 +676,24 @@ pub fn find_reverse_importers(
         .collect();
     let target_pkgs: HashSet<String> = target_paths.iter().map(|p| package_prefix(p)).collect();
 
+    let asks_tests = query_mentions_tests(query);
+    let target_pkg_names: Vec<String> = target_pkgs
+        .iter()
+        .filter_map(|pkg| pkg.split('/').nth(1).map(|s| s.to_ascii_lowercase()))
+        .filter(|s| s.len() >= 3)
+        .collect();
+
     let candidates: Vec<&String> = eligible_paths
         .iter()
         .filter(|p| {
+            let low = p.to_ascii_lowercase();
+            let is_test = low.contains(".test.")
+                || low.contains(".spec.")
+                || low.contains("/__tests__/");
             !already_scored.contains(*p)
                 && !target_paths.contains(*p)
                 && is_code_like(p)
+                && (asks_tests || !is_test)
         })
         .collect();
 
@@ -673,24 +706,40 @@ pub fn find_reverse_importers(
             if snap.source.len() > 512_000 {
                 return None;
             }
-            // Fast pre-check: file must mention at least one target filename stem before regex parsing.
+            // Fast pre-check: file must mention a target stem or target package name.
             let lower = snap.source.to_ascii_lowercase();
             let same_pkg = target_pkgs.contains(&package_prefix(p));
-            if !same_pkg && !target_stems.iter().any(|stem| lower.contains(stem)) {
+            let mentions_target = same_pkg
+                || target_stems.iter().any(|stem| lower.contains(stem))
+                || target_pkg_names
+                    .iter()
+                    .any(|pkg| lower.contains(&format!("/{pkg}")) || lower.contains(&format!("::{pkg}")));
+            if !mentions_target {
                 return None;
             }
             let imports = resolve_local_imports(p, &snap.source, eligible_paths);
             let matched_targets = imports.iter().filter(|imp| target_paths.contains(*imp)).count();
-            if matched_targets == 0 {
+            // Also count workspace barrel imports like `from "@scope/feat"` when target lives in `packages/feat`.
+            let barrel_match = !same_pkg
+                && target_pkg_names.iter().any(|pkg| {
+                    lower.contains(&format!("/{pkg}\"")) || lower.contains(&format!("/{pkg}'"))
+                });
+            if matched_targets == 0 && !barrel_match {
                 return None;
             }
-            let mut score = (matched_targets as f64) * 3.0 + if same_pkg { 1.5 } else { 0.0 };
+            let edge_score = (matched_targets as f64) * 3.0
+                + if barrel_match { 2.5 } else { 0.0 }
+                + if same_pkg { 1.5 } else { 0.0 };
+            let mut q_score = 0.0;
+            let mut distinct = 0usize;
             for qt in &terms {
                 if lower.contains(&qt.term) {
-                    score += qt.weight * 0.6;
+                    q_score += qt.weight * 0.8;
+                    distinct += 1;
                 }
             }
-            score *= path_prior_factor(p, query);
+            let score = (edge_score + q_score * (1.0 + 0.25 * distinct.saturating_sub(1) as f64))
+                * path_prior_factor(p, query);
             Some((score, (*p).clone()))
         })
         .collect();

@@ -32,23 +32,24 @@ use tokio::task::JoinSet;
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
 const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 1_900;
-const DIR_CONTENT_BUDGET_BYTES: usize = 2_400;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 1_350;
+const DIR_CONTENT_BUDGET_BYTES: usize = 2_000;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
 // Hybrid discovery & deep-selection bounds calibrated for multi-thousand-file monorepos.
 const HYBRID_FILE_SEEDS: usize = 32;
 const HYBRID_CONCEPTUAL_DIRS: usize = 10;
-const HYBRID_REV_CALLER_CAP: usize = 4;
-const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
+const HYBRID_REV_CALLER_CAP: usize = 8;
+const HYBRID_OUTGOING_IMPORT_CAP: usize = 8;
 const HYBRID_PKG_SIBLING_CAP: usize = 6;
 const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 7;
+const MAX_DEEP_SELECT_FILES: usize = 6;
 const MAX_FOLLOWUP_FILES: usize = 1;
-const MAX_PRE_RANK_CANDIDATES: usize = 18;
+const MAX_PRE_RANK_CANDIDATES: usize = 20;
 const MAX_RETURNED_FILES: usize = 13;
 const ASSESS_BATCH_SIZE: usize = 6;
-const MAX_FILES_PER_PACKAGE_DIVERSE: usize = 4;
+const MAX_FILES_PRIMARY_PKG: usize = 5;
+const MAX_FILES_SECONDARY_PKG: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -1288,17 +1289,27 @@ where
                 .then_with(|| a.path.cmp(&b.path))
         });
 
-        // Cross-package diversity pass before Stage 3 so a single package cannot monopolize
-        // all deep-selection slots on multi-package monorepo queries.
+        // Adaptive cross-package diversity pass before Stage 3: allow up to 5 files from the
+        // #1 primary domain package and at most 3 from any secondary package so every layer
+        // (core package, API, web, router, CI workflows) gets deep-selection representation.
         let distinct_pkgs: HashSet<String> = ordered.iter().map(|c| package_prefix(&c.path)).collect();
         if strategy == RetrievalStrategy::Hybrid && distinct_pkgs.len() >= 3 {
+            let primary_pkg = ordered
+                .first()
+                .map(|c| package_prefix(&c.path))
+                .unwrap_or_default();
             let mut pkg_counts: HashMap<String, usize> = HashMap::new();
             let mut primary = Vec::with_capacity(ordered.len());
             let mut deferred = Vec::new();
             for c in ordered.into_iter() {
                 let pkg = package_prefix(&c.path);
+                let cap = if pkg == primary_pkg {
+                    MAX_FILES_PRIMARY_PKG
+                } else {
+                    MAX_FILES_SECONDARY_PKG
+                };
                 let cnt = pkg_counts.entry(pkg).or_insert(0);
-                if *cnt < MAX_FILES_PER_PACKAGE_DIVERSE {
+                if *cnt < cap {
                     *cnt += 1;
                     primary.push(c);
                 } else {
@@ -1667,20 +1678,29 @@ where
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    // Apply soft cross-package diversity cap on final top-K selection when candidates span
-    // multiple packages, keeping overflow files available as deferred/additional path leads.
+    // Adaptive cross-package diversity pass on final top-K selection (up to 5 files from the
+    // #1 primary domain package, up to 3 from any secondary package).
     let final_pkgs: HashSet<String> = final_files
         .iter()
         .map(|f| package_prefix(&f.path))
         .collect();
     if strategy == RetrievalStrategy::Hybrid && final_pkgs.len() >= 3 {
+        let primary_pkg = final_files
+            .first()
+            .map(|f| package_prefix(&f.path))
+            .unwrap_or_default();
         let mut pkg_counts: HashMap<String, usize> = HashMap::new();
         let mut primary = Vec::with_capacity(final_files.len());
         let mut deferred = Vec::new();
         for f in final_files {
             let pkg = package_prefix(&f.path);
+            let cap = if pkg == primary_pkg {
+                MAX_FILES_PRIMARY_PKG
+            } else {
+                MAX_FILES_SECONDARY_PKG
+            };
             let cnt = pkg_counts.entry(pkg).or_insert(0);
-            if *cnt < MAX_FILES_PER_PACKAGE_DIVERSE {
+            if *cnt < cap {
                 *cnt += 1;
                 primary.push(f);
             } else {
@@ -1846,32 +1866,81 @@ where
         }
     }
 
-    // If an interrupted/timed-out run finished discovery with zero excerpts, attach compact
-    // zero-cost Tree-sitter excerpts around the top matched symbol of the top 5 files so
-    // bounded `--timeout` results still give rich, immediately readable production code.
+    // Attach compact zero-cost excerpts around the top matched symbol (or highest query-matching
+    // 30-line window for config/YAML files) for files that had no Stage 3 excerpts:
+    // - On interrupted/bounded runs: top 5 files (up to 55 lines each)
+    // - On complete runs: files ranked #1..#10 that didn't undergo Stage 3 (up to 32 lines each)
+    //   so cross-package lifecycle files (workflows, release toggles, deploy modules) show real
+    //   readable evidence instead of bare `locations only`.
     let had_any_excerpts = final_files.iter().any(|f| !f.excerpts.is_empty());
-    if !had_any_excerpts && (cancelled.load(Ordering::Relaxed) || issues.contains_key("request-limit")) {
-        for fe in final_files.iter_mut().take(5) {
-            if let Some(top_lead) = fe.leads.first().cloned()
-                && let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path)
-            {
-                let file_lines: Vec<&str> = snap.source.split('\n').collect();
-                if file_lines.is_empty() {
-                    continue;
+    let bounded_run = !had_any_excerpts
+        && (cancelled.load(Ordering::Relaxed) || issues.contains_key("request-limit"));
+    let fallback_cap = if bounded_run { 5 } else { 10 };
+    let max_snippet_lines = if bounded_run { 54 } else { 32 };
+    for fe in final_files.iter_mut().take(fallback_cap) {
+        if !fe.excerpts.is_empty() || fe.source_omitted {
+            continue;
+        }
+        let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path) else {
+            continue;
+        };
+        let file_lines: Vec<&str> = snap.source.split('\n').collect();
+        if file_lines.is_empty() {
+            continue;
+        }
+        if let Some(top_lead) = fe.leads.first().cloned() {
+            let s = top_lead.start_line.clamp(1, file_lines.len());
+            let e = top_lead
+                .end_line
+                .min(s + max_snippet_lines)
+                .clamp(s, file_lines.len());
+            let snippet = file_lines[s - 1..e].join("\n");
+            if !snippet.trim().is_empty() {
+                fe.excerpts.push(crate::types::Excerpt {
+                    start_line: s,
+                    end_line: e,
+                    source: snippet,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    partial: e < top_lead.end_line,
+                });
+            }
+        } else if !query_terms.is_empty() {
+            // Non-AST config/YAML files (e.g. `.github/workflows/*.yml`, `wrangler.jsonc`):
+            // extract the highest query-matching 32-line window.
+            let win_len = max_snippet_lines.min(file_lines.len());
+            let lower_lines: Vec<String> = file_lines.iter().map(|l| l.to_lowercase()).collect();
+            let mut best_s = 0usize;
+            let mut best_sc = 0.0f64;
+            for cand in 0..=file_lines.len().saturating_sub(win_len) {
+                let end = cand + win_len;
+                let mut sc = 0.0f64;
+                for qt in &query_terms {
+                    if qt.term.len() >= 3
+                        && lower_lines[cand..end]
+                            .iter()
+                            .any(|l| l.contains(&qt.term))
+                    {
+                        sc += qt.weight;
+                    }
                 }
-                let s = top_lead.start_line.clamp(1, file_lines.len());
-                let e = top_lead.end_line.min(s + 54).clamp(s, file_lines.len());
-                let snippet = file_lines[s - 1..e].join("\n");
-                if !snippet.trim().is_empty() {
-                    fe.excerpts.push(crate::types::Excerpt {
-                        start_line: s,
-                        end_line: e,
-                        source: snippet,
-                        source_byte_start: None,
-                        source_byte_end: None,
-                        partial: e < top_lead.end_line,
-                    });
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_s = cand;
                 }
+            }
+            let s = best_s + 1;
+            let e = (best_s + win_len).min(file_lines.len());
+            let snippet = file_lines[s - 1..e].join("\n");
+            if !snippet.trim().is_empty() {
+                fe.excerpts.push(crate::types::Excerpt {
+                    start_line: s,
+                    end_line: e,
+                    source: snippet,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    partial: s > 1 || e < file_lines.len(),
+                });
             }
         }
     }
