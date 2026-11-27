@@ -412,15 +412,18 @@ pub fn render_result_text(
             let bytes = blocks[bi].1.len();
             let src_ref = blocks[bi].1.as_str();
             let line_cnt = src_ref.lines().count();
-            // Skip tiny 1-2 line trait/signature stubs (e.g. a lone method signature with no body).
-            if line_cnt <= 2 && !src_ref.contains('{') && blocks.len() > 1 {
+            // Skip tiny 1-2 line unclosed headers (`impl Foo {`) or signature stubs with no body.
+            let is_stub = line_cnt <= 2
+                && ((!src_ref.contains('{') && !src_ref.contains("=>"))
+                    || (src_ref.contains('{') && !src_ref.contains('}')));
+            if is_stub && blocks.len() > 1 {
                 continue;
             }
             let is_bp = looks_like_boilerplate_block(src_ref);
             if is_bp && used_in_file > 0 {
                 continue;
             }
-            if rank_in_file >= 3 && used_in_file > 0 && block_scores[fi][bi] < 24.0 {
+            if rank_in_file >= 3 && used_in_file > 0 && block_scores[fi][bi] < 29.0 {
                 continue;
             }
             if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {
@@ -433,29 +436,36 @@ pub fn render_result_text(
         }
     }
 
-    // Pass 2: fill any remaining budget by score order (executable functions first, then boilerplate).
+    // Pass 2: fill remaining budget ONLY with high-signal executable blocks (score >= 30.0)
+    // rather than padding the packet with marginal low-scoring maintenance/boilerplate code.
     if remaining != usize::MAX && remaining > 0 {
-        for pass_boilerplate in [false, true] {
-            let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
-            for (fi, blocks) in rendered_per_file.iter().enumerate() {
-                for (bi, (_, src)) in blocks.iter().enumerate() {
-                    if !kept_flags[fi][bi] && looks_like_boilerplate_block(src) == pass_boilerplate {
-                        candidates.push((fi, bi, block_scores[fi][bi]));
-                    }
+        let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
+        for (fi, blocks) in rendered_per_file.iter().enumerate() {
+            for (bi, (_, src)) in blocks.iter().enumerate() {
+                let line_cnt = src.lines().count();
+                let is_stub = line_cnt <= 2
+                    && ((!src.contains('{') && !src.contains("=>"))
+                        || (src.contains('{') && !src.contains('}')));
+                if !kept_flags[fi][bi]
+                    && !is_stub
+                    && !looks_like_boilerplate_block(src)
+                    && block_scores[fi][bi] >= 30.0
+                {
+                    candidates.push((fi, bi, block_scores[fi][bi]));
                 }
             }
-            candidates.sort_by(|a, b| {
-                b.2.partial_cmp(&a.2)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
-            for (fi, bi, _) in candidates {
-                let bytes = rendered_per_file[fi][bi].1.len();
-                if bytes <= remaining {
-                    kept_flags[fi][bi] = true;
-                    remaining -= bytes;
-                }
+        }
+        candidates.sort_by(|a, b| {
+            b.2.partial_cmp(&a.2)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (fi, bi, _) in candidates {
+            let bytes = rendered_per_file[fi][bi].1.len();
+            if bytes <= remaining {
+                kept_flags[fi][bi] = true;
+                remaining -= bytes;
             }
         }
     }

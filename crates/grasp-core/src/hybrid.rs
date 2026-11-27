@@ -582,7 +582,13 @@ pub fn resolve_local_imports(
             try_candidates(&joined, &[".rs", "/mod.rs"]);
         }
 
-        // Locate enclosing `.../src` directory so `use crate::secrets::...` resolves to `.../src/secrets.rs`.
+        // Locate enclosing `.../src` directory so `use crate::secrets::...` resolves to `.../src/secrets.rs`,
+        // AND resolve workspace cross-crate imports (`use my_core::cache::...` -> `crates/my-core/src/cache.rs`).
+        static RUST_WS_USE_RE: OnceLock<Regex> = OnceLock::new();
+        let ws_use_re = RUST_WS_USE_RE.get_or_init(|| {
+            Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([a-z][a-z0-9_]+)::([a-z][a-z0-9_]+)")
+                .unwrap()
+        });
         let src_root = source_path
             .find("/src/")
             .map(|idx| format!("{}/src", &source_path[..idx]))
@@ -591,6 +597,21 @@ pub fn resolve_local_imports(
             for caps in crate_use_re.captures_iter(source) {
                 let m = &caps[1];
                 try_candidates(&format!("{root}/{m}"), &[".rs", "/mod.rs"]);
+            }
+        }
+        for caps in ws_use_re.captures_iter(source) {
+            let crate_ident = &caps[1];
+            let sub = &caps[2];
+            if matches!(crate_ident, "std" | "core" | "alloc" | "crate" | "super" | "self") {
+                continue;
+            }
+            let kebab = crate_ident.replace('_', "-");
+            for base in [
+                format!("crates/{kebab}/src/{sub}"),
+                format!("crates/{crate_ident}/src/{sub}"),
+                format!("{kebab}/src/{sub}"),
+            ] {
+                try_candidates(&base, &[".rs", "/mod.rs"]);
             }
         }
     }
