@@ -6,7 +6,7 @@ use crate::config::{PromptMode, RetrievalStrategy};
 use crate::file_types::{classify_file, FileType};
 use crate::fs::{FilesystemPolicy, RepoFilesystem, Snapshot, SnapshotOutcome, MAX_ENTRIES};
 use crate::hybrid::{
-    build_hybrid_plan, extract_weighted_terms, find_package_siblings,
+    build_hybrid_plan, extract_weighted_terms, find_discovered_symbol_peers, find_package_siblings,
     find_ranked_outgoing_imports, find_reverse_importers, package_prefix, query_mentions_tests,
 };
 use crate::prompts::{
@@ -552,6 +552,22 @@ where
                 for imported in out_imports {
                     if scored_file_paths.insert(imported.clone()) {
                         extra_paths.push(imported);
+                    }
+                }
+
+                // Pseudo-relevance discovered-symbol peers (finds cross-package files
+                // implementing the same rare hook/protocol discovered inside top admitted files).
+                let sym_peers = find_discovered_symbol_peers(
+                    &repo,
+                    &top_source_pairs,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    6,
+                );
+                for peer in sym_peers {
+                    if scored_file_paths.insert(peer.clone()) {
+                        extra_paths.push(peer);
                     }
                 }
 
@@ -1918,6 +1934,9 @@ where
         let is_test_path = lower_path.contains(".test.")
             || lower_path.contains(".spec.")
             || lower_path.contains("/__tests__/")
+            || lower_path.contains(".test-support.")
+            || lower_path.contains("test-support.")
+            || lower_path.contains("test_support")
             || lower_path.ends_with("_test.go")
             || lower_path.contains("/tests/");
         if !is_test_path

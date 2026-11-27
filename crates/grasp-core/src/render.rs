@@ -423,7 +423,7 @@ pub fn render_result_text(
             if is_bp && used_in_file > 0 {
                 continue;
             }
-            if rank_in_file >= 3 && used_in_file > 0 && block_scores[fi][bi] < 29.0 {
+            if rank_in_file >= 2 && used_in_file > 0 && block_scores[fi][bi] < 31.0 {
                 continue;
             }
             if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {

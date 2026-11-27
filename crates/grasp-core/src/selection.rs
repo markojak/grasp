@@ -116,6 +116,20 @@ where
         },
     );
 
+    // Record each declaration's true full AST span before giant-function chunking so a
+    // mid-function chunk scoring above lead threshold never reports a misleading start_line.
+    let mut full_decl_spans: HashMap<String, (usize, usize)> = HashMap::new();
+    for u in &inspection.units {
+        if u.class_context || u.name == "source" || u.name == "imports" {
+            continue;
+        }
+        let entry = full_decl_spans
+            .entry(u.name.clone())
+            .or_insert((u.range.start_line, u.range.end_line));
+        entry.0 = entry.0.min(u.range.start_line);
+        entry.1 = entry.1.max(u.range.end_line);
+    }
+
     let mut units: Vec<SourceUnit> = inspection
         .units
         .iter()
@@ -546,17 +560,21 @@ where
                     }
                     if combined > thresholds.lead && !unit.class_context {
                         let r = range_for_span(span);
-                        leads.insert(
-                            (unit.name.clone(), r.start_line, r.end_line),
-                            ReadingLead {
+                        let (full_s, full_e) = full_decl_spans
+                            .get(&unit.name)
+                            .copied()
+                            .unwrap_or((r.start_line, r.end_line));
+                        leads
+                            .entry((unit.name.clone(), full_s, full_e))
+                            .and_modify(|existing| existing.score = existing.score.max(combined))
+                            .or_insert(ReadingLead {
                                 name: unit.name.clone(),
-                                start_line: r.start_line,
-                                end_line: r.end_line,
-                                source_byte_start: r.source_byte_start,
-                                source_byte_end: r.source_byte_end,
+                                start_line: full_s,
+                                end_line: full_e,
+                                source_byte_start: None,
+                                source_byte_end: None,
                                 score: combined,
-                            },
-                        );
+                            });
                     }
                 }
             }
@@ -647,7 +665,7 @@ where
             .filter_map(|sp| {
                 let r = range_for_span(sp);
                 let mut start_line = r.start_line;
-                let end_line = r.end_line;
+                let mut end_line = r.end_line;
                 // Mark as partial ONLY when truly byte-sliced or overlapping a Tree-sitter
                 // split chunk unit (never via naive brace counting that breaks on regex/strings).
                 let overlaps_chunk = inspection.units.iter().any(|u| {
@@ -663,6 +681,22 @@ where
                         let t = lines[start_line - 1].trim();
                         if t.is_empty() || matches!(t, "}" | "};" | "}," | ");" | "])" | "});") {
                             start_line += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    // Trim trailing blank lines and comment-only lines belonging to the NEXT
+                    // declaration's doc comment so excerpts stop cleanly at the declaration end.
+                    while end_line > start_line {
+                        let t = lines[end_line - 1].trim();
+                        if t.is_empty()
+                            || t.starts_with("//")
+                            || t.starts_with("/*")
+                            || t.starts_with('*')
+                            || t.starts_with("*/")
+                            || t.starts_with("#[")
+                        {
+                            end_line -= 1;
                         } else {
                             break;
                         }

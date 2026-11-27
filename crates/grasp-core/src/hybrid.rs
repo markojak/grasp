@@ -814,6 +814,192 @@ pub fn find_reverse_importers(
     hits.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
+/// Pseudo-relevance symbol expansion (PRF for code): extracts distinctive domain identifiers
+/// (camelCase / snake_case / SCREAMING_CASE tokens >= 8 chars matching a query term/stem)
+/// discovered inside the top Stage-1 admitted files, then sweeps unscored code files across
+/// the repository (prioritizing uncovered packages) to surface sibling implementations of the
+/// same protocol/hook/pattern (e.g. `toModelOutput`, `budgetConversation`, `__LGATE__`,
+/// `contains_likely_secret`) that the user's natural-language query did not name verbatim.
+pub fn find_discovered_symbol_peers(
+    repo: &RepoFilesystem,
+    admitted_files: &[(String, String)],
+    already_scored: &HashSet<String>,
+    eligible_paths: &HashSet<String>,
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    if admitted_files.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    static IDENT_RE: OnceLock<Regex> = OnceLock::new();
+    let ident_re = IDENT_RE
+        .get_or_init(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]{7,48}\b").unwrap());
+
+    let terms = extract_weighted_terms(query);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let asks_tests = query_mentions_tests(query);
+    let admitted_pkgs: HashSet<String> = admitted_files
+        .iter()
+        .map(|(p, _)| package_prefix(p))
+        .collect();
+
+    // 1. Harvest candidate domain identifiers from the top admitted files that share at least
+    //    one meaningful word/stem with the query (e.g. query "model output" -> `toModelOutput`,
+    //    query "secret" -> `contains_likely_secret`, query "gate" -> `__LGATE__` / `resolveGates`).
+    let mut ident_scores: HashMap<String, f64> = HashMap::new();
+    for (path, hash) in admitted_files.iter().take(6) {
+        let Some(snap) = repo.is_unchanged(path, hash) else {
+            continue;
+        };
+        let mut seen_in_file: HashSet<String> = HashSet::new();
+        for m in ident_re.find_iter(&snap.source) {
+            let tok = m.as_str();
+            let has_internal_case = tok.bytes().any(|b| b.is_ascii_uppercase())
+                && tok.bytes().any(|b| b.is_ascii_lowercase());
+            let is_snake_or_const = tok.contains('_');
+            if !has_internal_case && !is_snake_or_const {
+                continue;
+            }
+            let low = tok.to_ascii_lowercase();
+            if seen_in_file.contains(&low) {
+                continue;
+            }
+            let mut match_w = 0.0f64;
+            let mut hits = 0usize;
+            for qt in &terms {
+                if qt.term.len() < 4 {
+                    continue;
+                }
+                let stem = if qt.term.is_ascii() && qt.term.len() >= 5 {
+                    &qt.term[..5]
+                } else {
+                    qt.term.as_str()
+                };
+                if low.contains(&qt.term) || (stem.len() >= 5 && low.contains(stem)) {
+                    match_w += qt.weight;
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                seen_in_file.insert(low);
+                // Prefer compound identifiers matching multiple query terms (e.g. `toModelOutput`, `budgetConversation`).
+                let bonus = match_w * (1.0 + 0.6 * hits.saturating_sub(1) as f64);
+                *ident_scores.entry(tok.to_string()).or_insert(0.0) += bonus;
+            }
+        }
+    }
+
+    if ident_scores.is_empty() {
+        return Vec::new();
+    }
+    let mut top_idents: Vec<(String, f64)> = ident_scores.into_iter().collect();
+    top_idents.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    top_idents.truncate(12);
+
+    let candidates: Vec<&String> = eligible_paths
+        .iter()
+        .filter(|p| {
+            let low = p.to_ascii_lowercase();
+            let is_test = low.contains(".test.")
+                || low.contains(".spec.")
+                || low.contains("/__tests__/")
+                || low.contains(".test-support.")
+                || low.contains("test-support.");
+            !already_scored.contains(*p) && is_code_like(p) && (asks_tests || !is_test)
+        })
+        .collect();
+
+    // 2. Sweep candidate files in parallel and record per-identifier document frequency so
+    //    overly generic symbols (> 60 files) are filtered out in favor of rare domain hooks.
+    let matches_per_file: Vec<(String, Vec<usize>, usize)> = candidates
+        .par_iter()
+        .filter_map(|p| {
+            let SnapshotOutcome::Ok(snap) = repo.read_snapshot(p, true) else {
+                return None;
+            };
+            if snap.source.len() > 256_000 || is_small_barrel(p, snap.source.len()) {
+                return None;
+            }
+            let mut matched_ids = Vec::new();
+            for (idx, (ident, _)) in top_idents.iter().enumerate() {
+                if snap.source.contains(ident.as_str()) {
+                    matched_ids.push(idx);
+                }
+            }
+            if matched_ids.is_empty() {
+                return None;
+            }
+            let low = snap.source.to_ascii_lowercase();
+            let q_hits = terms
+                .iter()
+                .filter(|qt| qt.term.len() >= 4 && low.contains(&qt.term))
+                .count();
+            Some(((*p).clone(), matched_ids, q_hits))
+        })
+        .collect();
+
+    let mut id_df = vec![0usize; top_idents.len()];
+    for (_, ids, _) in &matches_per_file {
+        for &idx in ids {
+            id_df[idx] += 1;
+        }
+    }
+
+    let mut scored: Vec<(f64, String)> = matches_per_file
+        .into_iter()
+        .filter_map(|(path, ids, q_hits)| {
+            let mut sc = 0.0f64;
+            for idx in ids {
+                let df = id_df[idx];
+                if df == 0 || df > 60 {
+                    continue;
+                }
+                let rarity = (65.0 / (df as f64 + 3.0)).ln().max(0.4);
+                sc += top_idents[idx].1 * rarity;
+            }
+            if sc <= 0.0 {
+                return None;
+            }
+            let new_pkg_boost = if !admitted_pkgs.contains(&package_prefix(&path)) {
+                1.45
+            } else {
+                1.0
+            };
+            let total = (sc + (q_hits as f64) * 1.2)
+                * new_pkg_boost
+                * path_prior_factor(&path, query);
+            Some((total, path))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    // Diversify across packages (max 2 peers per package) so multiple domain packages benefit.
+    let mut pkg_cnt: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(limit);
+    for (_, path) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        let cnt = pkg_cnt.entry(package_prefix(&path)).or_insert(0);
+        if *cnt < 2 {
+            *cnt += 1;
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// Find top unscored co-located code files inside the highest-scoring model-confirmed packages
 /// (ranked by query-term hits in path and body). Captures sibling modules in the same package
 /// that aren't directly connected by a 1-hop import edge.
@@ -997,10 +1183,16 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
         factor *= 0.55;
     }
 
-    if (lower.contains(".test.") || lower.contains(".spec.") || lower.contains("/__tests__/"))
+    if (lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains("/__tests__/")
+        || lower.contains(".test-support.")
+        || lower.contains("test-support.")
+        || lower.contains("test_support")
+        || lower.contains("test-utils"))
         && !asks_about_tests
     {
-        factor *= 0.72;
+        factor *= 0.65;
     }
 
     let asks_about_local_scripts =
