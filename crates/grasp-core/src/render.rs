@@ -67,7 +67,10 @@ fn looks_like_boilerplate_block(src: &str) -> bool {
         && (trimmed.contains("pub struct ")
             || trimmed.contains("pub enum ")
             || trimmed.contains("export interface ")
-            || trimmed.contains("export type "));
+            || trimmed.contains("export type ")
+            || (line_cnt <= 8
+                && trimmed.contains('=')
+                && (trimmed.contains("const ") || trimmed.contains("pub const "))));
     if is_compact_pub_schema {
         return false;
     }
