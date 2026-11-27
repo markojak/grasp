@@ -663,9 +663,10 @@ where
                     }
                 }
             }
-            // 1c. Promote 1-hop imported topic-stem modules (e.g. fs.rs -> `use crate::secrets`
-            // for a query mentioning "secret") even when they were already seen in Seed 1 below
-            // the admit floor, so directly imported domain modules are never silently dropped.
+            // 1c. Promote 1-hop imported modules that are either (a) topic-stem matched OR
+            // (b) compact shared dependencies imported by >= 2 admitted files, so key shared
+            // connecting modules (e.g. secret scanners, compile-time define builders, composition
+            // roots) are never silently dropped below the Stage 1 admit threshold.
             if !stop && !candidates.is_empty() {
                 let mut top_sources: Vec<(String, String)> = Vec::new();
                 for c in candidates.values().filter(|c| c.score >= thresholds.admit) {
@@ -674,7 +675,8 @@ where
                     }
                 }
                 let q_terms = extract_weighted_terms(&options.query);
-                let mut promoted_paths: Vec<String> = Vec::new();
+                let mut import_counts: HashMap<String, usize> = HashMap::new();
+                let mut topic_promoted: Vec<String> = Vec::new();
                 for (src_path, src_text) in &top_sources {
                     for imp in crate::hybrid::resolve_local_imports(
                         src_path,
@@ -684,6 +686,7 @@ where
                         if candidates.contains_key(&imp) {
                             continue;
                         }
+                        *import_counts.entry(imp.clone()).or_insert(0) += 1;
                         let stem = Path::new(&imp)
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -707,13 +710,41 @@ where
                                         && qt.term.starts_with(sp)))
                         });
                         if matches_topic {
-                            promoted_paths.push(imp);
+                            topic_promoted.push(imp);
                         }
                     }
                 }
-                promoted_paths.sort();
-                promoted_paths.dedup();
-                for imp in promoted_paths.into_iter().take(4) {
+                // Also include up to 2 compact shared modules imported by >= 2 admitted files
+                // that contain at least 2 query-term hits (skipping tiny index barrels).
+                let mut shared_imports: Vec<(usize, String)> = import_counts
+                    .into_iter()
+                    .filter(|(p, cnt)| {
+                        *cnt >= 2 && !p.ends_with("/index.ts") && !p.ends_with("/mod.rs")
+                    })
+                    .map(|(p, cnt)| (cnt, p))
+                    .collect();
+                shared_imports.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, imp) in shared_imports {
+                    if topic_promoted.len() >= 6 {
+                        break;
+                    }
+                    if topic_promoted.contains(&imp) {
+                        continue;
+                    }
+                    if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
+                        let low = snap.source.to_lowercase();
+                        let q_hits = q_terms
+                            .iter()
+                            .filter(|qt| qt.term.len() >= 4 && low.contains(&qt.term))
+                            .count();
+                        if snap.source.len() <= 12_000 && q_hits >= 2 {
+                            topic_promoted.push(imp);
+                        }
+                    }
+                }
+                topic_promoted.sort();
+                topic_promoted.dedup();
+                for imp in topic_promoted.into_iter().take(4) {
                     if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
                         let preview = build_nav_file_preview(&snap, &options.query);
                         previews.insert(imp.clone(), preview);
@@ -1874,6 +1905,11 @@ where
                         || u_src.contains("def ")
                         || u_src.contains("func ")
                         || u_src.contains("=>");
+                    let body_hits: usize = query_terms
+                        .iter()
+                        .filter(|qt| qt.term.chars().count() >= 3 && u_src.to_lowercase().contains(&qt.term))
+                        .count();
+                    let body_adj = (body_hits.min(4) as f64) * 0.015;
                     let kind_adj = if is_all_caps && bonus == 0.0 {
                         -0.25
                     } else if is_fn {
@@ -1887,7 +1923,7 @@ where
                         end_line: u.range.end_line,
                         source_byte_start: u.partial.then_some(u.source_byte_start),
                         source_byte_end: u.partial.then_some(u.source_byte_end),
-                        score: round4((fe.score * 0.7 + bonus + kind_adj).clamp(0.05, 0.99)),
+                        score: round4((fe.score * 0.7 + bonus + body_adj + kind_adj).clamp(0.05, 0.99)),
                     }
                 })
                 .collect();
@@ -2098,10 +2134,11 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
         e.1 = e.1.max(u.range.end_line);
     }
 
-    let is_covered = |excerpts: &[crate::types::Excerpt], s: usize, e: usize| -> bool {
+    // Any overlap with an already-kept excerpt disqualifies promotion so we never emit duplicate lines.
+    let overlaps_existing = |excerpts: &[crate::types::Excerpt], s: usize, e: usize| -> bool {
         excerpts
             .iter()
-            .any(|ex| ex.start_line <= s && ex.end_line >= e)
+            .any(|ex| ex.start_line <= e && ex.end_line >= s)
     };
     let is_executable = |s: usize, e: usize| -> bool {
         let lo = s.saturating_sub(1).min(file_lines.len());
@@ -2121,6 +2158,13 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
             .to_string()
     };
 
+    let top_existing = fe
+        .leads
+        .iter()
+        .map(|l| l.score)
+        .fold(0.88f64, f64::max);
+    let callee_score = (top_existing - 0.02).clamp(0.75, 0.89);
+
     let mut promoted: Vec<(String, usize, usize, f64)> = Vec::new();
     let mut active_text: String = fe
         .excerpts
@@ -2129,14 +2173,18 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Pass A (up to 2 hops): promote directly-called helper functions inside kept excerpts.
+    // Pass A (up to 2 hops): promote substantive directly-called helper functions (>= 8 lines)
+    // inside kept excerpts without outranking the file's primary entry points.
     for hop in 0..2 {
         let mut hop_hits: Vec<(String, usize, usize, usize)> = Vec::new();
         for (name, &(s, e)) in &decls {
-            if is_covered(&fe.excerpts, s, e) || promoted.iter().any(|p| p.0 == *name) {
+            if overlaps_existing(&fe.excerpts, s, e)
+                || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
+            {
                 continue;
             }
-            if e.saturating_sub(s) > 120 || !is_executable(s, e) {
+            let span_lines = e.saturating_sub(s) + 1;
+            if !(8..=120).contains(&span_lines) || !is_executable(s, e) {
                 continue;
             }
             let sn = short_name(name);
@@ -2150,13 +2198,13 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
             }
         }
         hop_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-        let cap = if hop == 0 { 3 } else { 1 };
+        let cap = if hop == 0 { 2 } else { 1 };
         for (name, s, e, _) in hop_hits.into_iter().take(cap) {
             let lo = s.saturating_sub(1).min(file_lines.len());
             let hi = e.min(file_lines.len());
             active_text.push('\n');
             active_text.push_str(&file_lines[lo..hi].join("\n"));
-            promoted.push((name, s, e, 0.93));
+            promoted.push((name, s, e, callee_score));
         }
     }
 
@@ -2175,8 +2223,8 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
     if selected_short_names.len() >= 2 {
         let mut best_caller: Option<(String, usize, usize, usize)> = None;
         for (name, &(s, e)) in &decls {
-            if is_covered(&fe.excerpts, s, e)
-                || promoted.iter().any(|p| p.0 == *name)
+            if overlaps_existing(&fe.excerpts, s, e)
+                || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
                 || e.saturating_sub(s) > 200
                 || !is_executable(s, e)
             {

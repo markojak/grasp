@@ -366,12 +366,20 @@ pub fn render_result_text(
         }
         let soft_cap = if fair_quota == usize::MAX {
             usize::MAX
-        } else {
+        } else if fi < 3 {
             fair_quota.saturating_mul(2)
+        } else {
+            fair_quota
         };
         for (rank_in_file, bi) in order.into_iter().enumerate() {
             let bytes = blocks[bi].1.len();
-            let is_bp = looks_like_boilerplate_block(&blocks[bi].1);
+            let src_ref = blocks[bi].1.as_str();
+            let line_cnt = src_ref.lines().count();
+            // Skip tiny 1-2 line trait/signature stubs (e.g. a lone method signature with no body).
+            if line_cnt <= 2 && !src_ref.contains('{') && blocks.len() > 1 {
+                continue;
+            }
+            let is_bp = looks_like_boilerplate_block(src_ref);
             // Once a file already has executable code kept in Pass 1, defer pure boilerplate
             // and lower-scoring fragments to Pass 2 so every file's top-ranked functions get
             // guaranteed budget first.
@@ -655,12 +663,31 @@ pub fn render_result_text(
                 lines.push(l.to_string());
             }
             if ex.partial && !has_inline_omission {
-                lines.push(format!(
-                    "... (partial excerpt; read {} around lines {}-{} for full context)",
-                    quote(&file.path),
-                    ex.start_line,
-                    ex.end_line
-                ));
+                // If this partial excerpt cuts inside a larger known declaration (e.g. a
+                // 2,000-line function), report the declaration's full span and remaining range.
+                let enclosing = file
+                    .leads
+                    .iter()
+                    .find(|l| l.start_line <= ex.start_line && l.end_line > ex.end_line);
+                if let Some(decl) = enclosing {
+                    let rem_start = ex.end_line + 1;
+                    lines.push(format!(
+                        "... (partial excerpt of {}@{}-{}; read {} lines {}-{} for remaining lines)",
+                        inline_label(&decl.name),
+                        decl.start_line,
+                        decl.end_line,
+                        quote(&file.path),
+                        rem_start,
+                        decl.end_line
+                    ));
+                } else {
+                    lines.push(format!(
+                        "... (partial excerpt; read {} around lines {}-{} for full context)",
+                        quote(&file.path),
+                        ex.start_line,
+                        ex.end_line
+                    ));
+                }
             }
             lines.push(fence);
         }

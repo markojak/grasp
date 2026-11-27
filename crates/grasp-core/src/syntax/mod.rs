@@ -484,7 +484,9 @@ pub fn build_file_preview(
     // 1. Opening context (imports, module header)
     builder.push_window(1, lines.len().min(32), budget_bytes / 4, "opening");
 
-    // 2. Query-matched declarations (name + body match across all supported languages)
+    // 2. Query-matched declarations (name + body match across all supported languages),
+    //    or top disjoint 16-line line-level query windows for YAML/JSON/TOML/unknown files.
+    let mut had_query_window = !matched_units.is_empty();
     if !matched_units.is_empty() {
         let remaining = builder.remaining();
         let per_match = ((remaining * 3) / 4 / matched_units.len()).max(220);
@@ -498,6 +500,50 @@ pub fn build_file_preview(
                 per_match,
                 &format!("match {}", u.name),
             );
+        }
+    } else if !tokens.is_empty() && lines.len() > 24 {
+        let win_len = 16usize.min(lines.len());
+        let lower_lines: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+        let mut best_windows: Vec<(usize, usize)> = Vec::new();
+        for _ in 0..2 {
+            let mut best_s = None;
+            let mut best_hits = 0usize;
+            for cand in 12..=lines.len().saturating_sub(win_len) {
+                if best_windows
+                    .iter()
+                    .any(|&(ws, we)| cand <= we + 6 && cand + win_len + 6 >= ws)
+                {
+                    continue;
+                }
+                let end = cand + win_len;
+                let distinct = tokens
+                    .iter()
+                    .filter(|tok| {
+                        tok.len() >= 3
+                            && lower_lines[cand..end]
+                                .iter()
+                                .any(|l| l.contains(tok.as_str()))
+                    })
+                    .count();
+                if distinct > best_hits {
+                    best_hits = distinct;
+                    best_s = Some(cand);
+                }
+            }
+            if let Some(s) = best_s {
+                best_windows.push((s, s + win_len));
+            } else {
+                break;
+            }
+        }
+        if !best_windows.is_empty() {
+            had_query_window = true;
+            best_windows.sort_by_key(|&(s, _)| s);
+            let remaining = builder.remaining();
+            let per_win = ((remaining * 4) / 5 / best_windows.len()).max(240);
+            for (s, e) in best_windows {
+                builder.push_window(s + 1, e.min(lines.len()), per_win, "query window");
+            }
         }
     }
 
@@ -529,7 +575,7 @@ pub fn build_file_preview(
         declarations.truncate(max_decls);
     }
 
-    let range_label = if matched_units.is_empty() {
+    let range_label = if !had_query_window {
         "sampled source ranges"
     } else {
         "query-assisted source windows"
