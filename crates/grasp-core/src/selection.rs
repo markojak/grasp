@@ -268,8 +268,8 @@ where
                         matched.push(ti);
                     }
                 }
-                // Strongly boost groups that DEFINE a symbol whose name directly matches a query
-                // term or 5-char stem (e.g. `redact_text`, `secret_values`, `resolve_profile`).
+                // Strongly boost groups that define a symbol whose name directly matches a
+                // query term or 5-char stem.
                 let mut sym_name_bonus = 0.0f64;
                 for u in &grp {
                     let u_low = u.name.to_lowercase();
@@ -288,7 +288,7 @@ where
                     }
                 }
                 // Favor substantive executable logic groups over pure type/enum/const/Default
-                // definitions so core handlers (`resolve_profile`, `post_json`) beat boilerplate.
+                // definitions so core logic beats configuration boilerplate.
                 let has_substantive_fn = grp.iter().any(|u| {
                     let n = u.name.as_str();
                     let is_trivial = n.ends_with(".default")
@@ -625,7 +625,7 @@ where
         }
 
         // Avoid padding across sibling function boundaries when multiple ranges exist so
-        // adjacent declarations (e.g. build_auth_headers + redact_text) stay separate clean blocks.
+        // adjacent declarations stay separate clean blocks.
         let pad = if whole_ranges.len() > 1 { 0 } else { 1 };
         let mut expanded_spans = partial_spans;
         for r in whole_ranges {
@@ -639,8 +639,7 @@ where
         }
 
         // Merge strictly overlapping spans, and only merge adjacent spans when the combined
-        // block stays compact (<= 55 lines) so separate methods like `charge_logical_request`
-        // and `post_json` never fuse into one giant block whose interior gets elided.
+        // block stays compact (<= 55 lines) so separate methods stay independently scannable.
         let bounded_spans = merge_spans_bounded(expanded_spans, &index, 55);
         bounded_spans
             .into_iter()
@@ -648,14 +647,10 @@ where
                 let r = range_for_span(sp);
                 let mut start_line = r.start_line;
                 let end_line = r.end_line;
-                // Mark as partial whenever byte-sliced OR overlapping any split chunk unit
-                // (e.g. a giant function like `run()` split into line-aligned chunks) OR
-                // omitting a trait/impl container header that isn't inside this block.
+                // Mark as partial ONLY when truly byte-sliced or overlapping a Tree-sitter
+                // split chunk unit (never via naive brace counting that breaks on regex/strings).
                 let overlaps_chunk = inspection.units.iter().any(|u| {
-                    u.partial
-                        && u.range.start_line <= end_line
-                        && u.range.end_line >= start_line
-                        && !(start_line <= u.range.start_line && end_line >= u.range.end_line && !u.partial)
+                    u.partial && u.range.start_line <= end_line && u.range.end_line >= start_line
                 });
                 let partial = r.is_partial() || overlaps_chunk;
                 let text = if r.is_partial() {
@@ -676,18 +671,13 @@ where
                 if text.trim().is_empty() {
                     return None;
                 }
-                // Detect trait/method snippets missing an outer closing brace so agents
-                // never mistake a partial trait excerpt for the entire trait.
-                let opens = text.bytes().filter(|&b| b == b'{').count();
-                let closes = text.bytes().filter(|&b| b == b'}').count();
-                let unbalanced = opens != closes;
                 Some(Excerpt {
                     start_line,
                     end_line,
                     source: text,
                     source_byte_start: r.source_byte_start,
                     source_byte_end: r.source_byte_end,
-                    partial: partial || unbalanced,
+                    partial,
                 })
             })
             .collect()

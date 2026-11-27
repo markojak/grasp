@@ -1348,7 +1348,7 @@ where
                 let eval = evaluator.clone();
                 let repo_ref = repo.clone();
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank < 3 { 4 } else { 2 })
+                    Some(if rank < 2 { 5 } else { 2 })
                 } else {
                     None
                 };
@@ -1795,19 +1795,36 @@ where
                         })
                         .map(|qt| qt.weight * 0.14)
                         .sum();
-                    // Deprioritize ALL_CAPS constants so functions/methods surface first on timeout/locations-only files.
+                    // Deprioritize ALL_CAPS constants and pure type/enum definitions so executable
+                    // functions/methods surface first on timeout and locations-only files.
                     let is_all_caps = u.name.chars().any(|c| c.is_ascii_alphabetic())
                         && u.name
                             .chars()
                             .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase());
-                    let const_pen = if is_all_caps && bonus == 0.0 { -0.25 } else { 0.0 };
+                    let u_src = snap
+                        .source
+                        .get(u.source_byte_start..u.source_byte_end)
+                        .unwrap_or("");
+                    let is_fn = u_src.contains("fn ")
+                        || u_src.contains("function ")
+                        || u_src.contains("async ")
+                        || u_src.contains("def ")
+                        || u_src.contains("func ")
+                        || u_src.contains("=>");
+                    let kind_adj = if is_all_caps && bonus == 0.0 {
+                        -0.25
+                    } else if is_fn {
+                        0.16
+                    } else {
+                        -0.08
+                    };
                     crate::types::ReadingLead {
                         name: u.name,
                         start_line: u.range.start_line,
                         end_line: u.range.end_line,
                         source_byte_start: u.partial.then_some(u.source_byte_start),
                         source_byte_end: u.partial.then_some(u.source_byte_end),
-                        score: round4((fe.score * 0.7 + bonus + const_pen).clamp(0.05, 0.99)),
+                        score: round4((fe.score * 0.7 + bonus + kind_adj).clamp(0.05, 0.99)),
                     }
                 })
                 .collect();

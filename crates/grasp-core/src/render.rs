@@ -352,8 +352,7 @@ pub fn render_result_text(
         .collect();
 
     // Pass 1: allocate up to `fair_quota` per file, prioritizing the highest model-scored
-    // executable functions (e.g. build_auth_headers, redact_text, post_json, main, resolve_profile)
-    // ahead of lower-scoring boilerplate or long orchestrators.
+    // executable functions ahead of lower-scoring boilerplate or type definitions.
     for (fi, blocks) in rendered_per_file.iter().enumerate() {
         let mut used_in_file = 0usize;
         let mut order: Vec<usize> = (0..blocks.len()).collect();
@@ -374,9 +373,8 @@ pub fn render_result_text(
             let bytes = blocks[bi].1.len();
             let is_bp = looks_like_boilerplate_block(&blocks[bi].1);
             // Once a file already has executable code kept in Pass 1, defer pure boilerplate
-            // (`Cli`/`AuthCommandArgs`/`ProfileConfig::default`) and lower-scoring fragments
-            // to Pass 2 so every file's top-ranked symbols (`build_auth_headers`, `resolve_profile`,
-            // `is_sensitive_name`) get guaranteed budget first.
+            // and lower-scoring fragments to Pass 2 so every file's top-ranked functions get
+            // guaranteed budget first.
             if is_bp && used_in_file > 0 {
                 continue;
             }
