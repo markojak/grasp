@@ -242,10 +242,15 @@ where
     };
     if groups.len() > max_groups {
         let terms = extract_weighted_terms(query);
-        let group_matches: Vec<(usize, Vec<usize>, f64, Vec<SourceUnit>)> = groups
+        struct GroupScore {
+            matched: Vec<usize>,
+            sym_bonus: f64,
+            kind_mult: f64,
+            units: Vec<SourceUnit>,
+        }
+        let group_matches: Vec<GroupScore> = groups
             .into_iter()
-            .enumerate()
-            .map(|(idx, grp)| {
+            .map(|grp| {
                 let start = grp[0].source_byte_start;
                 let end = grp.last().map(|u| u.source_byte_end).unwrap_or(start);
                 let chunk = source.get(start..end).unwrap_or("");
@@ -261,6 +266,25 @@ where
                         matched.push(ti);
                     }
                 }
+                // Strongly boost groups that DEFINE a symbol whose name directly matches a query
+                // term or 5-char stem (e.g. `redact_text`, `secret_values`, `resolve_profile`).
+                let mut sym_name_bonus = 0.0f64;
+                for u in &grp {
+                    let u_low = u.name.to_lowercase();
+                    for qt in &terms {
+                        if qt.term.chars().count() < 3 {
+                            continue;
+                        }
+                        let stem = if qt.term.is_ascii() && qt.term.len() >= 5 {
+                            &qt.term[..5]
+                        } else {
+                            qt.term.as_str()
+                        };
+                        if u_low.contains(&qt.term) || (stem.len() >= 5 && u_low.contains(stem)) {
+                            sym_name_bonus += qt.weight * 5.0;
+                        }
+                    }
+                }
                 // Favor executable logic groups (functions/methods) over pure struct/enum/const
                 // definitions so core handlers beat clap/config boilerplate.
                 let has_fn = chunk.contains("fn ")
@@ -270,13 +294,17 @@ where
                     || chunk.contains("func ")
                     || chunk.contains("=>");
                 let kind_mult = if has_fn { 1.0 } else { 0.55 };
-                (idx, matched, kind_mult, grp)
+                GroupScore {
+                    matched,
+                    sym_bonus: sym_name_bonus,
+                    kind_mult,
+                    units: grp,
+                }
             })
             .collect();
 
-        // Greedy set-cover group selection: reward uncovered query terms 3x so every facet
-        // of a multi-part query (e.g. credentials + env + redaction + retries + cancellation)
-        // gets a selected declaration group in giant files.
+        // Greedy set-cover group selection: reward uncovered query terms 3x + direct symbol-name
+        // matches 5x so every facet of a multi-part query gets a selected declaration group.
         let mut covered = vec![false; terms.len()];
         let mut used = vec![false; group_matches.len()];
         let mut picked_indices: Vec<usize> = Vec::with_capacity(max_groups);
@@ -284,13 +312,13 @@ where
         for _ in 0..max_groups {
             let mut best_pos: Option<usize> = None;
             let mut best_gain = -1.0f64;
-            for (pos, (_, matched, kind_mult, _)) in group_matches.iter().enumerate() {
+            for (pos, gm) in group_matches.iter().enumerate() {
                 if used[pos] {
                     continue;
                 }
-                let mut gain = 0.0f64;
+                let mut gain = gm.sym_bonus;
                 let mut new_terms = 0usize;
-                for &ti in matched {
+                for &ti in &gm.matched {
                     if !covered[ti] {
                         gain += terms[ti].weight * 3.0;
                         new_terms += 1;
@@ -298,7 +326,7 @@ where
                         gain += terms[ti].weight * 0.25;
                     }
                 }
-                gain *= (1.0 + 0.20 * new_terms.saturating_sub(1) as f64) * *kind_mult;
+                gain *= (1.0 + 0.20 * new_terms.saturating_sub(1) as f64) * gm.kind_mult;
                 if gain > best_gain {
                     best_gain = gain;
                     best_pos = Some(pos);
@@ -308,7 +336,7 @@ where
                 break;
             };
             used[pos] = true;
-            for &ti in &group_matches[pos].1 {
+            for &ti in &group_matches[pos].matched {
                 covered[ti] = true;
             }
             picked_indices.push(pos);
@@ -318,7 +346,7 @@ where
         groups = group_matches
             .into_iter()
             .enumerate()
-            .filter_map(|(pos, (_, _, _, grp))| picked_set.contains(&pos).then_some(grp))
+            .filter_map(|(pos, gm)| picked_set.contains(&pos).then_some(gm.units))
             .collect();
     }
 
@@ -568,9 +596,13 @@ where
                 .any(|sp| sp.start < u.source_byte_end && sp.end > u.source_byte_start)
             {
                 for &hdr in &u.owner_headers {
-                    let (hs, he) = index.byte_span(hdr);
-                    if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
-                        whole_ranges.push(hdr);
+                    // Only include an owner header (e.g. `impl Foo {`) when it sits right next
+                    // to the selected method; distant 1-line owner headers create noisy fragments.
+                    if u.range.start_line.saturating_sub(hdr.end_line) <= 12 {
+                        let (hs, he) = index.byte_span(hdr);
+                        if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
+                            whole_ranges.push(hdr);
+                        }
                     }
                 }
             }
