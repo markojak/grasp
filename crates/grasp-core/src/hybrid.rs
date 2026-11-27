@@ -126,8 +126,9 @@ pub fn build_hybrid_plan(
     let all_eligible_paths: HashSet<String> = paths.iter().cloned().collect();
     let terms = extract_weighted_terms(query);
 
-    // Small repo fast-path: read all files directly without needing BM25 pruning.
-    if total_files <= max_file_seeds {
+    // Tiny repo fast-path: score all files directly only when the repo has <= 10 files;
+    // larger repos use BM25 + Tree-sitter symbol pruning so unrelated files don't waste calls.
+    if total_files <= max_file_seeds.min(10) {
         let mut seeds: Vec<HybridSeed> = paths
             .par_iter()
             .filter_map(|p| match repo.read_snapshot(p, true) {

@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 24_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 20_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -458,6 +458,8 @@ pub fn render_result_text(
     // rather than padding the packet with marginal low-scoring maintenance/boilerplate code.
     if remaining != usize::MAX && remaining > 0 {
         let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
+        // Pass 2: fill remaining budget ONLY with high-signal executable/schema blocks
+        // (score >= 34.0) so packets stay compact and dense instead of padding with maintenance code.
         for (fi, blocks) in rendered_per_file.iter().enumerate() {
             for (bi, (_, src)) in blocks.iter().enumerate() {
                 let line_cnt = src.lines().count();
@@ -467,7 +469,7 @@ pub fn render_result_text(
                 if !kept_flags[fi][bi]
                     && !is_stub
                     && !looks_like_boilerplate_block(src)
-                    && block_scores[fi][bi] >= 30.0
+                    && block_scores[fi][bi] >= 34.0
                 {
                     candidates.push((fi, bi, block_scores[fi][bi]));
                 }
