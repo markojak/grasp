@@ -348,6 +348,7 @@ where
     // -------------------------------------------------------------------------
     evaluator.set_phase(PHASE_DISCOVERING);
     let mut bm25_fallback_seeds: Vec<(String, String)> = Vec::new();
+    let mut promoted_orchestrators: HashSet<String> = HashSet::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -819,8 +820,9 @@ where
                             .then_with(|| b.1.cmp(&a.1))
                             .then_with(|| a.2.cmp(&b.2))
                     });
-                    for (_, _, caller) in orch_hits.into_iter().take(3) {
+                    for (_, _, caller) in orch_hits.into_iter().take(2) {
                         orchestrator_promoted.insert(caller.clone());
+                        promoted_orchestrators.insert(caller.clone());
                         if !topic_promoted.contains(&caller) {
                             topic_promoted.push(caller);
                         }
@@ -1391,11 +1393,19 @@ where
                 && assessed_map
                     .get(&c.path)
                     .is_some_and(|(roles, _)| roles.iter().any(|r| r == "implementation"));
-            let base = assessed_map
-                .get(&c.path)
-                .and_then(|(_, p)| *p)
-                .map(|p| 0.50 * c.score + 0.50 * p)
-                .unwrap_or(c.score * 0.82);
+            let base = if promoted_orchestrators.contains(&c.path) {
+                assessed_map
+                    .get(&c.path)
+                    .and_then(|(_, p)| *p)
+                    .map(|p| 0.65 * c.score + 0.35 * p.max(0.55))
+                    .unwrap_or(c.score * 0.90)
+            } else {
+                assessed_map
+                    .get(&c.path)
+                    .and_then(|(_, p)| *p)
+                    .map(|p| 0.50 * c.score + 0.50 * p)
+                    .unwrap_or(c.score * 0.82)
+            };
             let mut role_adj = if is_doc && !asks_docs_s2 {
                 -0.24
             } else if is_impl {
@@ -1464,10 +1474,11 @@ where
             .iter()
             .take(MAX_DEEP_SELECT_FILES)
             .filter(|c| {
-                let stage2_ok = files
-                    .get(&c.path)
-                    .and_then(|fe| fe.priority)
-                    .is_none_or(|p| p >= 0.30);
+                let stage2_ok = promoted_orchestrators.contains(&c.path)
+                    || files
+                        .get(&c.path)
+                        .and_then(|fe| fe.priority)
+                        .is_none_or(|p| p >= 0.30);
                 c.score >= adaptive_floor && stage2_ok
             })
             .count();
@@ -1902,7 +1913,11 @@ where
     if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 3 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
-            if f.priority.is_some_and(|p| p < 0.30) && f.excerpts.is_empty() && !stem_matches_query(&f.path) {
+            if f.priority.is_some_and(|p| p < 0.30)
+                && f.excerpts.is_empty()
+                && !stem_matches_query(&f.path)
+                && !promoted_orchestrators.contains(&f.path)
+            {
                 continue;
             }
             if idx < 4
