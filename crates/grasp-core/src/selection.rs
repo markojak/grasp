@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const SOURCE_UNIT_BYTES: usize = 12_000;
 pub const WHOLE_FILE_CONTEXT_BYTES: usize = 12_000;
 pub const SOURCE_BATCH_LIMIT: usize = 24;
-const MAX_GROUPS_CODE_FILE: usize = 5;
+const MAX_GROUPS_CODE_FILE: usize = 4;
 const MAX_GROUPS_TEST_FILE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +49,7 @@ pub struct SelectionOutcome {
 /// Inspect a candidate file, group its declarations within the model's token window, score each
 /// declaration via the decision backend (supporting both `Noul` and `ScoreChoice` modes), and build
 /// donor + presentation excerpts with comment-absorbing context windows.
+#[allow(clippy::too_many_arguments)]
 pub async fn select_file<F>(
     snapshot: &Snapshot,
     query: &str,
@@ -56,6 +57,7 @@ pub async fn select_file<F>(
     evaluator: &Evaluator,
     selected_evidence: Option<&[DonorEvidence]>,
     previous: Option<&FileEvidence>,
+    max_groups_override: Option<usize>,
     check_fresh: F,
 ) -> SelectionOutcome
 where
@@ -238,7 +240,7 @@ where
     let max_groups = if is_test_file && !asks_tests {
         MAX_GROUPS_TEST_FILE
     } else {
-        MAX_GROUPS_CODE_FILE
+        max_groups_override.unwrap_or(MAX_GROUPS_CODE_FILE).max(1)
     };
     if groups.len() > max_groups {
         let terms = extract_weighted_terms(query);

@@ -43,7 +43,7 @@ const HYBRID_REV_CALLER_CAP: usize = 4;
 const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
 const HYBRID_PKG_SIBLING_CAP: usize = 6;
 const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 8;
+const MAX_DEEP_SELECT_FILES: usize = 7;
 const MAX_FOLLOWUP_FILES: usize = 1;
 const MAX_PRE_RANK_CANDIDATES: usize = 18;
 const MAX_RETURNED_FILES: usize = 13;
@@ -929,6 +929,7 @@ where
                                                 &evaluator,
                                                 None,
                                                 None,
+                                                None,
                                                 || {
                                                     if repo_ref
                                                         .is_unchanged(&p_clone, &h_clone)
@@ -1340,12 +1341,17 @@ where
             std::pin::Pin<Box<dyn std::future::Future<Output = SelectTask> + Send>>,
         > = VecDeque::new();
 
-        for c in ordered.iter().take(deep_count) {
+        for (rank, c) in ordered.iter().take(deep_count).enumerate() {
             if !group_counts.contains_key(&c.path) {
                 let c_clone = c.clone();
                 let query = options.query.clone();
                 let eval = evaluator.clone();
                 let repo_ref = repo.clone();
+                let max_groups = if strategy == RetrievalStrategy::Hybrid {
+                    Some(if rank < 3 { 4 } else { 2 })
+                } else {
+                    None
+                };
                 pending_tasks.push_back(Box::pin(async move {
                     let Some(snap) = repo_ref.is_unchanged(&c_clone.path, &c_clone.content_hash)
                     else {
@@ -1365,15 +1371,23 @@ where
                     let p = c_clone.path.clone();
                     let h = c_clone.content_hash.clone();
                     let r2 = repo_ref.clone();
-                    let sel =
-                        select_file(&snap, &query, c_clone.score, &eval, None, None, || {
+                    let sel = select_file(
+                        &snap,
+                        &query,
+                        c_clone.score,
+                        &eval,
+                        None,
+                        None,
+                        max_groups,
+                        || {
                             if r2.is_unchanged(&p, &h).is_some() {
                                 Ok(())
                             } else {
                                 Err(EvalError::SourceInvalid)
                             }
-                        })
-                        .await;
+                        },
+                    )
+                    .await;
                     SelectTask::Selected {
                         path: c_clone.path,
                         outcome: Some(Box::new(sel)),
@@ -1523,6 +1537,7 @@ where
                     &evaluator,
                     Some(&donors),
                     prev.as_ref(),
+                    Some(2),
                     || {
                         if repo_ref.is_unchanged(&p, &h).is_some() {
                             Ok(())
@@ -1860,7 +1875,7 @@ where
     });
     let additional_leads: Vec<String> = overflow_all
         .into_iter()
-        .take(12)
+        .take(20)
         .map(|c| c.path.clone())
         .collect();
 

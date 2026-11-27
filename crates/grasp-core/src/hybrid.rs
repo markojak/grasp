@@ -315,14 +315,43 @@ pub fn build_hybrid_plan(
             .then_with(|| a.snapshot.path.cmp(&b.snapshot.path))
     });
 
-    // Apply per-directory diversity AND reserve at least 85% of seed slots for code/config
-    // so large JSON/data/doc/fixture corpora never crowd out real implementation files.
+    // Apply per-directory diversity, reserve up to 3 slots for CI/deploy workflows when the
+    // query asks about deployment/staging/CI, and reserve >= 85% of seed slots for code/config.
+    let q_low_seeds = query.to_ascii_lowercase();
+    let asks_deploy_ci = q_low_seeds.contains("deploy")
+        || q_low_seeds.contains("staging")
+        || q_low_seeds.contains("workflow")
+        || q_low_seeds.contains("publish")
+        || q_low_seeds.contains("branch")
+        || q_low_seeds.contains("pipeline")
+        || q_low_seeds.contains("wrangler");
+
     let mut file_seeds: Vec<HybridSeed> = Vec::with_capacity(max_file_seeds);
     let mut overflow: Vec<HybridSeed> = Vec::new();
     let mut per_dir: HashMap<String, usize> = HashMap::new();
     let mut covered_packages: HashSet<String> = HashSet::new();
     let mut non_code_seeds = 0usize;
     let max_non_code_seeds = (max_file_seeds / 6).max(3);
+
+    if asks_deploy_ci {
+        let mut wf_picked = 0usize;
+        let mut rest = Vec::with_capacity(reranked.len());
+        for seed in reranked {
+            let p_low = seed.snapshot.path.to_ascii_lowercase();
+            let is_deploy_cfg = p_low.starts_with(".github/workflows/")
+                || p_low.ends_with("/wrangler.jsonc")
+                || p_low.ends_with("/wrangler.toml");
+            if is_deploy_cfg && wf_picked < 3 && file_seeds.len() < max_file_seeds {
+                wf_picked += 1;
+                *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
+                covered_packages.insert(package_prefix(&seed.snapshot.path));
+                file_seeds.push(seed);
+            } else {
+                rest.push(seed);
+            }
+        }
+        reranked = rest;
+    }
 
     for seed in reranked {
         let dir = parent_dir(&seed.snapshot.path);
@@ -813,7 +842,7 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
     }
 
     let ftype = classify_file(path, None);
-    let mut factor = match ftype {
+    let mut factor: f64 = match ftype {
         FileType::Code => 1.0,
         FileType::Config => 0.78,
         FileType::Docs => {
@@ -868,6 +897,21 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
     if (lower.contains("/scripts/dev-") || lower.ends_with("/local-dev.ts")) && !asks_about_local_scripts
     {
         factor *= 0.72;
+    }
+
+    let asks_about_deploy_ci = q_lower.contains("deploy")
+        || q_lower.contains("staging")
+        || q_lower.contains("workflow")
+        || q_lower.contains("publish")
+        || q_lower.contains("branch")
+        || q_lower.contains("pipeline")
+        || q_lower.contains("wrangler");
+    if asks_about_deploy_ci
+        && (lower.starts_with(".github/workflows/")
+            || lower.ends_with("/wrangler.jsonc")
+            || lower.ends_with("/wrangler.toml"))
+    {
+        factor = factor.max(1.30_f64);
     }
     factor
 }

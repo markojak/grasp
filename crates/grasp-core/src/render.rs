@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 38_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 34_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -344,8 +344,8 @@ pub fn render_result_text(
                     } else {
                         1.0
                     };
-                    let sym_bonus = if sym_name_hit { 6.0 } else { 0.0 };
-                    (lead_score * 30.0 + sym_bonus + q_hits) * bp_mult
+                    let sym_bonus = if sym_name_hit { 4.0 } else { 0.0 };
+                    (lead_score * 38.0 + sym_bonus + q_hits) * bp_mult
                 })
                 .collect()
         })
@@ -505,9 +505,18 @@ pub fn render_result_text(
     if result.status == RetrievalStatus::Interrupted {
         lines.push("Interrupted.".into());
     }
+    let locations_only_count = prepared
+        .iter()
+        .filter(|(file, ex, om)| ex.is_empty() && !*om && !file.leads.is_empty())
+        .count();
     if omitted_count > 0 {
+        let loc_part = if locations_only_count > 0 {
+            format!("; {locations_only_count} lower-ranked file(s) show symbol locations only")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "Source partially/fully omitted for {omitted_count} file(s) under source cap (locations remain available)."
+            "Source budget: {omitted_count} file(s) had extra excerpts omitted under source cap{loc_part} (all symbol locations remain available)."
         ));
     }
     for w in &result.warnings {
@@ -548,13 +557,30 @@ pub fn render_result_text(
         } else {
             "locations only"
         };
-        let top_syms: Vec<String> = file
-            .leads
-            .iter()
-            .filter(|l| l.name != "source" && l.name != "imports")
-            .take(3)
-            .map(|l| inline_label(&l.name))
-            .collect();
+        // Truth-in-advertising inline symbols: when source is shown below, list ONLY symbols
+        // whose range overlaps the actually shown excerpts so agents never assume an omitted
+        // function's body was already included.
+        let top_syms: Vec<String> = if !excerpts.is_empty() {
+            file.leads
+                .iter()
+                .filter(|l| {
+                    l.name != "source"
+                        && l.name != "imports"
+                        && excerpts
+                            .iter()
+                            .any(|(ex, _)| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                })
+                .take(3)
+                .map(|l| inline_label(&l.name))
+                .collect()
+        } else {
+            file.leads
+                .iter()
+                .filter(|l| l.name != "source" && l.name != "imports")
+                .take(3)
+                .map(|l| inline_label(&l.name))
+                .collect()
+        };
         let sym_hint = if top_syms.is_empty() {
             String::new()
         } else {
@@ -607,7 +633,9 @@ pub fn render_result_text(
 
     for (file, excerpts, _) in &prepared {
         for (ex, rendered_src) in excerpts {
-            let annotation = if ex.partial {
+            let has_inline_omission = rendered_src.contains("lines omitted:");
+            let is_partial = ex.partial || has_inline_omission;
+            let annotation = if is_partial {
                 match (ex.source_byte_start, ex.source_byte_end) {
                     (Some(s), Some(e)) => format!(" (partial excerpt; UTF-8 bytes [{s}, {e}))"),
                     _ => " (partial excerpt)".to_string(),
@@ -627,6 +655,14 @@ pub fn render_result_text(
             lines.push(fence.clone());
             for l in rendered_src.split('\n') {
                 lines.push(l.to_string());
+            }
+            if ex.partial && !has_inline_omission {
+                lines.push(format!(
+                    "... (partial chunk; read {} around lines {}-{} for surrounding context)",
+                    quote(&file.path),
+                    ex.start_line,
+                    ex.end_line
+                ));
             }
             lines.push(fence);
         }
