@@ -2254,13 +2254,13 @@ where
         }
     }
 
-    // Always surface up to 12 remaining qualified admitted paths (sorted by score desc) so the
-    // overflow summary never tells an agent about hidden files without naming actionable paths.
+    // Only surface high-confidence overflow paths (`score >= admit + 0.25`, e.g. >= 0.75) so
+    // borderline noise files don't clutter leads, and keep `omitted_candidates` 1:1 with the
+    // qualified overflow pool so there is never an unexplained hidden-path mismatch.
     let returned_paths: HashSet<&str> = final_files.iter().map(|f| f.path.as_str()).collect();
-    let omitted_candidates = candidates.len().saturating_sub(final_files.len());
     let mut overflow_all: Vec<&Candidate> = candidates
         .values()
-        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= thresholds.admit + 0.12)
+        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= thresholds.admit + 0.25)
         .collect();
     overflow_all.sort_by(|a, b| {
         b.score
@@ -2268,6 +2268,7 @@ where
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.path.cmp(&b.path))
     });
+    let omitted_candidates = overflow_all.len();
     let additional_leads: Vec<String> = overflow_all
         .into_iter()
         .take(20)
@@ -2548,7 +2549,8 @@ fn promote_intra_file_call_graph(
         let body = file_lines[lo..hi].join("\n");
         let is_schema = body.contains("pub struct ")
             || body.contains("export interface ")
-            || body.contains("export type ");
+            || body.contains("export type ")
+            || (span_lines <= 3 && (body.contains("const ") || body.contains("pub const ")));
         if !is_schema || body.contains("#[arg(") {
             continue;
         }
@@ -2714,10 +2716,12 @@ fn promote_intra_file_call_graph(
                     ws -= 1;
                 }
                 let mut we = (ws + win_len - 1).min(e);
-                let max_we = (we + 14).min(e);
+                let max_we = (we + 24).min(e);
                 while we < max_we {
-                    let cur = file_lines.get(we.saturating_sub(1)).map(|l| l.trim()).unwrap_or("");
-                    if cur.ends_with(';') || cur.ends_with('}') {
+                    let cur_line = file_lines.get(we.saturating_sub(1)).copied().unwrap_or("");
+                    let cur_indent = cur_line.len() - cur_line.trim_start().len();
+                    let cur = cur_line.trim();
+                    if cur_indent <= body_indent && (cur.ends_with(';') || cur.ends_with('}')) {
                         break;
                     }
                     we += 1;

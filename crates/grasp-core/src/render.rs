@@ -663,7 +663,7 @@ pub fn render_result_text(
         // whose range overlaps the actually shown excerpts, preferring exported entry points
         // over private leaf helpers so module headlines accurately reflect the file's API.
         let top_syms: Vec<String> = if !excerpts.is_empty() {
-            let mut matching: Vec<(bool, f64, String)> = file
+            let mut matching: Vec<(bool, f64, usize, String)> = file
                 .leads
                 .iter()
                 .filter_map(|l| {
@@ -678,21 +678,27 @@ pub fn render_result_text(
                         && !l.name.ends_with(".new")
                         && !l.name.ends_with(".default");
                     let label = format!("{}@{}-{}", inline_label(&l.name), l.start_line, l.end_line);
-                    Some((is_pub, l.score, label))
+                    Some((is_pub, l.score, l.start_line, label))
                 })
                 .collect();
             matching.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
             });
-            matching.into_iter().take(3).map(|(_, _, n)| n).collect()
+            let mut picked: Vec<(usize, String)> =
+                matching.into_iter().take(3).map(|(_, _, sl, n)| (sl, n)).collect();
+            picked.sort_by_key(|(sl, _)| *sl);
+            picked.into_iter().map(|(_, n)| n).collect()
         } else {
-            file.leads
+            let mut picked: Vec<(usize, String)> = file
+                .leads
                 .iter()
                 .filter(|l| l.name != "source" && l.name != "imports")
                 .take(3)
-                .map(|l| format!("{}@{}-{}", inline_label(&l.name), l.start_line, l.end_line))
-                .collect()
+                .map(|l| (l.start_line, format!("{}@{}-{}", inline_label(&l.name), l.start_line, l.end_line)))
+                .collect();
+            picked.sort_by_key(|(sl, _)| *sl);
+            picked.into_iter().map(|(_, n)| n).collect()
         };
         let sym_hint = if top_syms.is_empty() {
             String::new()
