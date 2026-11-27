@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 38_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 155;
@@ -368,7 +368,7 @@ pub fn render_result_text(
         let soft_cap = if fair_quota == usize::MAX {
             usize::MAX
         } else {
-            fair_quota.saturating_mul(7) / 5
+            fair_quota.saturating_mul(9) / 5
         };
         for bi in order {
             let bytes = blocks[bi].1.len();
