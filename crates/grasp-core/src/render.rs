@@ -1,8 +1,35 @@
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 0;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 32_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
+const MAX_RENDERED_EXCERPT_LINES: usize = 80;
+const ELIDE_HEAD_LINES: usize = 55;
+const ELIDE_TAIL_LINES: usize = 15;
+
+fn cap_excerpt_lines(path: &str, start_line: usize, end_line: usize, source: &str) -> String {
+    let raw_lines: Vec<&str> = source.split('\n').collect();
+    if raw_lines.len() <= MAX_RENDERED_EXCERPT_LINES {
+        return source.to_string();
+    }
+    let head_end = ELIDE_HEAD_LINES.min(raw_lines.len());
+    let tail_start = raw_lines.len().saturating_sub(ELIDE_TAIL_LINES).max(head_end);
+    let omitted = tail_start.saturating_sub(head_end);
+    if omitted < 5 {
+        return source.to_string();
+    }
+    let omitted_start_line = start_line + head_end;
+    let omitted_end_line = (start_line + tail_start).saturating_sub(1).min(end_line);
+    let mut out = Vec::with_capacity(head_end + 1 + (raw_lines.len() - tail_start));
+    out.extend_from_slice(&raw_lines[..head_end]);
+    let marker = format!(
+        "... ({omitted} lines omitted: lines {omitted_start_line}-{omitted_end_line}; read {} for full block)",
+        quote(path)
+    );
+    out.push(&marker);
+    out.extend_from_slice(&raw_lines[tail_start..]);
+    out.join("\n")
+}
 
 fn quote(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
@@ -31,12 +58,18 @@ pub fn render_result_text(
         max_source_bytes
     };
 
+    let cap_blocks = max_source_bytes > 0;
     let mut prepared = Vec::with_capacity(result.files.len());
     for file in &result.files {
         let mut omitted = file.source_omitted;
-        let mut kept = Vec::new();
+        let mut kept: Vec<(&crate::types::Excerpt, String)> = Vec::new();
         for ex in &file.excerpts {
-            let bytes = ex.source.len();
+            let rendered_src = if cap_blocks {
+                cap_excerpt_lines(&file.path, ex.start_line, ex.end_line, &ex.source)
+            } else {
+                ex.source.clone()
+            };
+            let bytes = rendered_src.len();
             if bytes > remaining {
                 omitted = true;
                 continue;
@@ -44,7 +77,7 @@ pub fn render_result_text(
             if remaining != usize::MAX {
                 remaining -= bytes;
             }
-            kept.push(ex);
+            kept.push((ex, rendered_src));
         }
         prepared.push((file, kept, omitted));
     }
@@ -125,7 +158,7 @@ pub fn render_result_text(
             "source below"
         } else if *omitted {
             "source omitted"
-        } else if no_locations {
+        } else if no_locations || file.leads.is_empty() {
             "path only"
         } else {
             "locations only"
@@ -133,21 +166,30 @@ pub fn render_result_text(
         lines.push(format!("- {} — {}; {}", quote(&file.path), roles, state));
     }
 
-    if !result.additional_leads.is_empty() || result.omitted_candidates > 0 {
-        let extra_note = if result.omitted_candidates > result.additional_leads.len() {
+    if !result.additional_leads.is_empty() {
+        let shown = result.additional_leads.len();
+        let extra_note = if result.omitted_candidates > shown {
             format!(
-                "Additional high-scoring paths ({} more admitted files beyond top {}; use rg for exhaustive symbol/caller sweeps):",
+                "Additional high-scoring paths ({shown} shown; {} total admitted beyond top {} — use rg for exhaustive symbol/caller sweeps):",
                 result.omitted_candidates,
                 prepared.len()
             )
         } else {
-            "Additional high-scoring paths (not excerpted; use rg for exhaustive symbol/caller sweeps):"
-                .to_string()
+            format!(
+                "Additional high-scoring paths ({shown} shown — use rg for exhaustive symbol/caller sweeps):"
+            )
         };
         lines.push(extra_note);
         for path in &result.additional_leads {
             lines.push(format!("- {} — path lead", quote(path)));
         }
+    } else if result.omitted_candidates > 0 {
+        lines.push(format!(
+            "Note: {} additional lower-scoring {} admitted beyond top {} (use rg for exhaustive symbol/caller sweeps).",
+            result.omitted_candidates,
+            if result.omitted_candidates == 1 { "file was" } else { "files were" },
+            prepared.len()
+        ));
     }
 
     lines.push(if no_locations {
@@ -157,7 +199,7 @@ pub fn render_result_text(
     });
 
     for (file, excerpts, _) in &prepared {
-        for ex in excerpts {
+        for (ex, rendered_src) in excerpts {
             let annotation = if ex.partial {
                 match (ex.source_byte_start, ex.source_byte_end) {
                     (Some(s), Some(e)) => format!(" (partial excerpt; UTF-8 bytes [{s}, {e}))"),
@@ -174,9 +216,9 @@ pub fn render_result_text(
                 ex.end_line,
                 annotation
             ));
-            let fence = safe_fence(&ex.source);
+            let fence = safe_fence(rendered_src);
             lines.push(fence.clone());
-            for l in ex.source.split('\n') {
+            for l in rendered_src.split('\n') {
                 lines.push(l.to_string());
             }
             lines.push(fence);
@@ -184,24 +226,48 @@ pub fn render_result_text(
     }
 
     if !no_locations && !prepared.is_empty() {
-        lines.push(String::new());
-        lines.push("Declaration locations:".into());
-        for (file, _, omitted) in &prepared {
-            lines.push(format!("- {}", quote(&file.path)));
-            let mut sorted_leads = file.leads.clone();
-            sorted_leads.sort_by_key(|l| (l.start_line, l.end_line));
-            for lead in sorted_leads {
-                lines.push(format!(
-                    "  {}@{}-{}",
-                    inline_label(&lead.name),
-                    lead.start_line,
-                    lead.end_line
-                ));
-            }
-            if *omitted {
-                lines.push("  Some source omitted; locations remain available.".into());
+        let with_leads: Vec<_> = prepared
+            .iter()
+            .filter(|(file, _, omitted)| !file.leads.is_empty() || *omitted)
+            .collect();
+        if !with_leads.is_empty() {
+            lines.push(String::new());
+            lines.push("Declaration locations:".into());
+            for (file, _, omitted) in with_leads {
+                lines.push(format!("- {}", quote(&file.path)));
+                for lead in &file.leads {
+                    lines.push(format!(
+                        "  {}@{}-{}",
+                        inline_label(&lead.name),
+                        lead.start_line,
+                        lead.end_line
+                    ));
+                }
+                if *omitted {
+                    lines.push("  Some source omitted; locations remain available.".into());
+                }
             }
         }
+    }
+
+    if result.counts.requests > 0 || result.counts.cache_hits > 0 || result.counts.wall_ms > 0 {
+        let secs = result.counts.wall_ms as f64 / 1000.0;
+        let tok_str = if result.counts.input_tokens >= 1_000 {
+            format!("{:.1}k", result.counts.input_tokens as f64 / 1000.0)
+        } else {
+            result.counts.input_tokens.to_string()
+        };
+        lines.push(String::new());
+        lines.push(format!(
+            "Stats: {} {}, {} model {}, {} input tokens, {:.1}s (cache hits: {}).",
+            prepared.len(),
+            if prepared.len() == 1 { "file" } else { "files" },
+            result.counts.requests,
+            if result.counts.requests == 1 { "call" } else { "calls" },
+            tok_str,
+            secs,
+            result.counts.cache_hits
+        ));
     }
 
     let full = format!("{}\n\nEnd context.\n", lines.join("\n"));
@@ -390,10 +456,11 @@ mod tests {
             counts: SearchCounts::default(),
         };
 
-        let full = render_result_text(&res, 0, 100_000, false);
+        let full = render_result_text(&res, 32_000, 100_000, false);
         assert!(full.contains("src/overflow.rs"));
         assert!(full.contains("not exhaustive"));
-        assert!(full.contains("3 more admitted files"));
+        assert!(full.contains("1 shown; 3 total admitted beyond top 1"));
+        assert!(full.contains("lines omitted"));
 
         let out = render_result_text(&res, 0, 700, false);
         assert!(out.len() <= 700);

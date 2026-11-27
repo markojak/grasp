@@ -1,9 +1,10 @@
 use crate::client::{EvalError, EvalMeta, Evaluator};
 use crate::config::{PromptMode, RetrievalStrategy};
+use crate::file_types::{classify_file, FileType};
 use crate::fs::{FilesystemPolicy, RepoFilesystem, Snapshot, SnapshotOutcome, MAX_ENTRIES};
 use crate::hybrid::{
-    build_hybrid_plan, find_package_siblings, find_ranked_outgoing_imports, find_reverse_importers,
-    query_mentions_tests,
+    build_hybrid_plan, extract_weighted_terms, find_package_siblings,
+    find_ranked_outgoing_imports, find_reverse_importers, query_mentions_tests,
 };
 use crate::prompts::{
     build_batched_assessment_request, build_navigation_request, decl_summaries_from_ranges,
@@ -72,10 +73,9 @@ where
     let started = Instant::now();
     let repo = Arc::new(
         RepoFilesystem::new(&options.root, options.policy.clone(), cancelled.clone()).map_err(
-            |e| EvalError::Provider {
-                status: None,
-                message: format!("failed to open search root: {e}"),
-                split_eligible: false,
+            |e| EvalError::InvalidRoot {
+                path: options.root.display().to_string(),
+                message: e.to_string(),
             },
         )?,
     );
@@ -1140,7 +1140,14 @@ where
             if let Some(fe) = files.get_mut(path)
                 && !fe.source_omitted
             {
-                fe.roles = roles.clone();
+                let mut normalized_roles = roles.clone();
+                if classify_file(path, None) == FileType::Docs {
+                    normalized_roles.retain(|r| r != "implementation");
+                    if !normalized_roles.iter().any(|r| r == "docs") {
+                        normalized_roles.push("docs".to_string());
+                    }
+                }
+                fe.roles = normalized_roles;
                 fe.priority = *priority;
             }
         }
@@ -1148,22 +1155,31 @@ where
         // Re-order candidates using Stage 1 nav score + Stage 2 assessment priority before
         // picking the top `deep_count` files for Stage 3 declaration selection!
         let asks_tests = query_mentions_tests(&options.query);
+        let q_lower_s2 = options.query.to_ascii_lowercase();
+        let asks_docs_s2 = q_lower_s2.contains("doc")
+            || q_lower_s2.contains("readme")
+            || q_lower_s2.contains("changelog")
+            || q_lower_s2.contains("agents.md");
         let stage2_rank = |c: &Candidate| -> f64 {
             let lower = c.path.to_ascii_lowercase();
+            let is_doc = classify_file(&c.path, None) == FileType::Docs;
             let is_test = lower.contains(".test.")
                 || lower.contains(".spec.")
                 || assessed_map
                     .get(&c.path)
                     .is_some_and(|(roles, _)| roles.iter().any(|r| r == "test") && !roles.iter().any(|r| r == "implementation"));
-            let is_impl = assessed_map
-                .get(&c.path)
-                .is_some_and(|(roles, _)| roles.iter().any(|r| r == "implementation"));
+            let is_impl = !is_doc
+                && assessed_map
+                    .get(&c.path)
+                    .is_some_and(|(roles, _)| roles.iter().any(|r| r == "implementation"));
             let base = assessed_map
                 .get(&c.path)
                 .and_then(|(_, p)| *p)
                 .map(|p| 0.50 * c.score + 0.50 * p)
                 .unwrap_or(c.score * 0.82);
-            let role_adj = if is_impl {
+            let role_adj = if is_doc && !asks_docs_s2 {
+                -0.14
+            } else if is_impl {
                 0.05
             } else if is_test && !asks_tests {
                 -0.08
@@ -1460,19 +1476,31 @@ where
         .collect();
 
     let asks_tests_final = query_mentions_tests(&options.query);
+    let q_lower_final = options.query.to_ascii_lowercase();
+    let asks_docs_final = q_lower_final.contains("doc")
+        || q_lower_final.contains("readme")
+        || q_lower_final.contains("changelog")
+        || q_lower_final.contains("agents.md");
     let rank_key = |f: &FileEvidence| -> f64 {
         let max_decl = f
             .source_decisions
             .iter()
             .map(|d| d.score)
             .fold(0.0_f64, f64::max);
-        let excerpt_boost = if !f.excerpts.is_empty() { 0.06 } else { 0.0 };
-        let is_impl = f.roles.iter().any(|r| r == "implementation");
+        let is_doc = classify_file(&f.path, None) == FileType::Docs;
+        let excerpt_boost = if !f.excerpts.is_empty() && !is_doc {
+            0.06
+        } else {
+            0.0
+        };
+        let is_impl = !is_doc && f.roles.iter().any(|r| r == "implementation");
         let lower = f.path.to_ascii_lowercase();
         let is_test = lower.contains(".test.")
             || lower.contains(".spec.")
             || (f.roles.iter().any(|r| r == "test") && !is_impl);
-        let role_adj = if is_impl {
+        let role_adj = if is_doc && !asks_docs_final {
+            -0.14
+        } else if is_impl {
             0.05
         } else if is_test && !asks_tests_final {
             -0.08
@@ -1514,6 +1542,49 @@ where
     }
     if strategy == RetrievalStrategy::Hybrid && final_files.len() > MAX_RETURNED_FILES {
         final_files.truncate(MAX_RETURNED_FILES);
+    }
+
+    // Populate zero-cost Tree-sitter symbol leads for non-deep-selected files (so `locations only`
+    // files always provide real symbols when declarations exist) and collapse repeated split-chunk
+    // leads sharing the same symbol name (e.g. giant functions split into many chunks).
+    let query_terms = extract_weighted_terms(&options.query);
+    for fe in &mut final_files {
+        if fe.leads.is_empty()
+            && fe.excerpts.is_empty()
+            && let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&fe.path, true)
+        {
+            let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+            let mut local_leads: Vec<crate::types::ReadingLead> = insp
+                .units
+                .into_iter()
+                .filter(|u| !u.class_context && u.name != "source" && u.name != "imports")
+                .map(|u| {
+                    let u_lower = u.name.to_lowercase();
+                    let bonus: f64 = query_terms
+                        .iter()
+                        .filter(|qt| qt.term.chars().count() >= 3 && u_lower.contains(&qt.term))
+                        .map(|qt| qt.weight * 0.1)
+                        .sum();
+                    crate::types::ReadingLead {
+                        name: u.name,
+                        start_line: u.range.start_line,
+                        end_line: u.range.end_line,
+                        source_byte_start: u.partial.then_some(u.source_byte_start),
+                        source_byte_end: u.partial.then_some(u.source_byte_end),
+                        score: (fe.score * 0.7 + bonus).min(0.99),
+                    }
+                })
+                .collect();
+            local_leads.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.start_line.cmp(&b.start_line))
+            });
+            local_leads.truncate(12);
+            fe.leads = local_leads;
+        }
+        fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
     }
 
     // Preserve overflow high-confidence admitted paths as compact 1-line leads so
@@ -1812,6 +1883,37 @@ fn find_relation_anchor(
     None
 }
 
+fn collapse_and_rank_leads(leads: Vec<crate::types::ReadingLead>) -> Vec<crate::types::ReadingLead> {
+    if leads.is_empty() {
+        return leads;
+    }
+    let mut merged: HashMap<String, crate::types::ReadingLead> = HashMap::new();
+    for lead in leads {
+        merged
+            .entry(lead.name.clone())
+            .and_modify(|e| {
+                e.start_line = e.start_line.min(lead.start_line);
+                e.end_line = e.end_line.max(lead.end_line);
+                e.score = e.score.max(lead.score);
+                if e.source_byte_start.is_some() || lead.source_byte_start.is_some() {
+                    e.source_byte_start = None;
+                    e.source_byte_end = None;
+                }
+            })
+            .or_insert(lead);
+    }
+    let mut out: Vec<crate::types::ReadingLead> = merged.into_values().collect();
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(20);
+    out
+}
+
 fn find_repository_context(repo: &RepoFilesystem, files: &[FileEvidence]) -> RepositoryContext {
     let mut dirs: BTreeSet<String> = BTreeSet::new();
     dirs.insert(String::new());
@@ -1834,7 +1936,7 @@ fn find_repository_context(repo: &RepoFilesystem, files: &[FileEvidence]) -> Rep
         } else {
             format!("{dir}/AGENTS.md")
         };
-        match repo.lookup_eligible_file(&rel) {
+        match repo.lookup_instruction_file(&rel) {
             Ok(true) => instruction_files.push(rel),
             Ok(false) => {}
             Err(_) => incomplete = true,

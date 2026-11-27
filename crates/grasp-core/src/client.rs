@@ -23,6 +23,8 @@ pub const PARSER_VERSION: &str = "tree-sitter-0.25-ts-js-rs-py-go-astro";
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum EvalError {
+    #[error("cannot open search root `{path}`: {message}")]
+    InvalidRoot { path: String, message: String },
     #[error("authentication failed (HTTP {status}): {message}")]
     Authentication { status: u16, message: String },
     #[error("inference endpoint is offline: {0}")]
@@ -46,6 +48,7 @@ pub enum EvalError {
 impl EvalError {
     pub fn kind_str(&self) -> &'static str {
         match self {
+            EvalError::InvalidRoot { .. } => "invalid-root",
             EvalError::Authentication { .. } => "authentication",
             EvalError::EndpointOffline(_) => "endpoint_offline",
             EvalError::RequestLimit => "request-limit",
@@ -941,9 +944,9 @@ impl Evaluator {
         }
 
         before_attempt()?;
-        self.requests.fetch_add(1, Ordering::Relaxed);
         match self.backend.send(request, meta.navigation).await {
             Ok((resp, status)) => {
+                self.requests.fetch_add(1, Ordering::Relaxed);
                 if let Some(usage) = &resp.usage {
                     if let Some(inp) = usage.input_tokens {
                         self.input_tokens.fetch_add(inp, Ordering::Relaxed);
@@ -976,6 +979,9 @@ impl Evaluator {
                 Ok(resp)
             }
             Err(err) => {
+                if !matches!(err, EvalError::RequestLimit | EvalError::Cancelled) {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(trace) = &self.trace {
                     let status = match &err {
                         EvalError::Authentication { status, .. } => Some(*status),

@@ -592,6 +592,31 @@ impl ProfileConfig {
             .unwrap_or_else(|| self.base_url.clone())
     }
 
+    /// Return a safe host display label that preserves well-known public/local endpoints
+    /// while masking private/custom hostnames unless explicitly requested.
+    pub fn display_host_masked(&self) -> String {
+        let host = self.display_host();
+        let lower = host.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "api.typesafe.ai"
+                | "openrouter.ai"
+                | "api.openai.com"
+                | "127.0.0.1"
+                | "localhost"
+                | "[::1]"
+                | "::1"
+        ) {
+            return host;
+        }
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() >= 3 {
+            format!("*.{}", parts[parts.len() - 2..].join("."))
+        } else {
+            "[custom-host]".to_string()
+        }
+    }
+
     pub fn secret_values(&self) -> Vec<String> {
         let mut secrets = Vec::new();
         if let Some(t) = self.token.as_deref()

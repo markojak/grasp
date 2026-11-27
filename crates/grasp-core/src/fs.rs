@@ -480,6 +480,35 @@ impl RepoFilesystem {
         listing
     }
 
+    /// Check whether an instruction file (such as `AGENTS.md`) exists under the root and is
+    /// not excluded by `.gitignore` or hidden/protected rules, explicitly ignoring `--only` and
+    /// `--exclude-types` filters so `--only code` never hides repository rules.
+    pub fn lookup_instruction_file(&self, rel: &str) -> Result<bool, &'static str> {
+        let Some((abs, norm)) = self.resolve_rel(rel) else {
+            return Ok(false);
+        };
+        let meta = match fs::symlink_metadata(&abs) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("unreadable"),
+        };
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        let parent = abs.parent().unwrap_or(&self.root);
+        let chain = self.ignore_chain_for_dir(parent);
+        if Self::is_ignored_by_chain(&chain, &abs, false) {
+            return Ok(false);
+        }
+        if let Some(ex) = &self.exclude_matcher
+            && ex.matched(&abs, false).is_ignore()
+        {
+            return Ok(false);
+        }
+        let _ = norm;
+        Ok(true)
+    }
+
     pub fn lookup_eligible_file(&self, rel: &str) -> Result<bool, &'static str> {
         let Some((abs, norm)) = self.resolve_rel(rel) else {
             return Ok(false);

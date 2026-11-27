@@ -81,19 +81,19 @@ pub async fn run_auth(args: AuthCliArgs, cancelled: Arc<AtomicBool>) -> Result<(
             eprintln!(
                 "Verifying {} ({})...",
                 profile_name,
-                verify_copy.display_host()
+                verify_copy.display_host_masked()
             );
-            let detail = verify_profile(&profile_name, &verify_copy, cancelled).await?;
+            let detail = verify_profile(&profile_name, &verify_copy, cancelled, false).await?;
             eprintln!("Verified: {detail}");
         } else {
             let spinner = cliclack::spinner();
             spinner.start(format!(
                 "Verifying connection to {} ({})...",
-                verify_copy.display_host(),
+                verify_copy.display_host_masked(),
                 verify_copy.model
             ));
             let res = match verify_res {
-                Ok(()) => verify_profile(&profile_name, &verify_copy, cancelled.clone()).await,
+                Ok(()) => verify_profile(&profile_name, &verify_copy, cancelled.clone(), false).await,
                 Err(e) => Err(anyhow!("{e}")),
             };
             match res {
@@ -144,7 +144,7 @@ pub async fn run_auth(args: AuthCliArgs, cancelled: Arc<AtomicBool>) -> Result<(
             "Saved profile `{}`{} ({}) to {}",
             profile_name,
             default_note,
-            profile_to_save.display_host(),
+            profile_to_save.display_host_masked(),
             saved_path.display()
         );
     } else {
@@ -152,7 +152,7 @@ pub async fn run_auth(args: AuthCliArgs, cancelled: Arc<AtomicBool>) -> Result<(
             "Saved profile `{}`{} ({}) -> {}",
             profile_name,
             default_note,
-            profile_to_save.display_host(),
+            profile_to_save.display_host_masked(),
             saved_path.display()
         ))?;
     }
@@ -614,6 +614,7 @@ pub async fn verify_profile(
     profile_name: &str,
     profile: &ProfileConfig,
     cancelled: Arc<AtomicBool>,
+    show_host: bool,
 ) -> Result<String> {
     let backend = build_http_backend(profile.clone(), 10, cancelled)?;
     let evaluator = Evaluator::new(
@@ -665,16 +666,19 @@ pub async fn verify_profile(
         .and_then(|h| h.whoami.as_ref())
         .and_then(|w| w.get("token_name"))
         .and_then(|s| s.as_str())
-        .map(|n| format!(", token={n}"))
+        .map(|n| format!(", token_name={n}"))
         .unwrap_or_default();
     let mode_tag = match profile.protocol {
         ProtocolKind::SystemOne => "systemone".to_string(),
         ProtocolKind::OpenAiChat => format!("openai-chat/{}", profile.scoring_mode.as_str()),
     };
+    let host_label = if show_host {
+        profile.display_host()
+    } else {
+        profile.display_host_masked()
+    };
     Ok(format!(
-        "host={}, protocol={}, model={}, score={score:.2}, latency={ms}{who}",
-        profile.display_host(),
-        mode_tag,
+        "host={host_label}, protocol={mode_tag}, model={}, score={score:.2}, latency={ms}{who}",
         profile.model
     ))
 }

@@ -77,6 +77,18 @@ impl From<ScoringModeArg> for ScoringMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProgressArg {
+    /// TTY spinner when interactive; periodic stderr heartbeat every 5s in non-TTY shells
+    Auto,
+    /// Periodic plain-text progress lines on stderr
+    Plain,
+    /// Periodic NDJSON progress objects on stderr
+    Json,
+    /// Disable progress output on stderr
+    Off,
+}
+
 #[derive(Debug, Clone, Args)]
 struct PolicyArgs {
     /// Include hidden files and directories
@@ -91,10 +103,10 @@ struct PolicyArgs {
     /// Include sensitive filenames, private keys, and high-entropy secret matches
     #[arg(long)]
     include_sensitive: bool,
-    /// Only search these comma-separated file categories (repeatable)
+    /// Only search these comma-separated file categories (code, config, docs, data, audio, video, archives, logs, temp, unknown; repeatable)
     #[arg(long = "only", value_name = "TYPES")]
     only: Vec<String>,
-    /// Exclude these comma-separated file categories (repeatable; wins over --only)
+    /// Exclude these comma-separated file categories (code, config, docs, data, audio, video, archives, logs, temp, unknown; wins over --only)
     #[arg(long = "exclude-types", value_name = "TYPES")]
     exclude_types: Vec<String>,
     /// Skip paths matching a root-relative gitignore pattern (repeatable)
@@ -203,6 +215,14 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
     max_output_bytes: usize,
 
+    /// Wall-clock timeout in seconds (returns partial results if reached; 0 = unlimited)
+    #[arg(long, value_name = "SECS", default_value_t = 0)]
+    timeout: u64,
+
+    /// Stderr progress mode (auto emits a periodic heartbeat in non-TTY agent shells)
+    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    progress: ProgressArg,
+
     /// Omit trailing declaration locations section
     #[arg(long)]
     no_locations: bool,
@@ -286,6 +306,9 @@ enum Commands {
         profile: Option<String>,
         #[arg(long)]
         env_file: Option<PathBuf>,
+        /// Show the full endpoint host unmasked
+        #[arg(long)]
+        show_host: bool,
     },
     /// Preview eligible files and bytes without making any model calls
     Files {
@@ -326,7 +349,11 @@ enum Commands {
 #[derive(Debug, Subcommand)]
 enum ProfileAction {
     /// List saved profiles
-    List,
+    List {
+        /// Show full endpoint hosts unmasked
+        #[arg(long)]
+        show_host: bool,
+    },
     /// Set the default profile
     Use { name: String },
     /// Remove a saved profile
@@ -405,16 +432,20 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Commands::Profiles { action } => {
-                run_profiles(action.unwrap_or(ProfileAction::List))?;
+                run_profiles(action.unwrap_or(ProfileAction::List { show_host: false }))?;
                 Ok(ExitCode::SUCCESS)
             }
-            Commands::Doctor { profile, env_file } => {
+            Commands::Doctor {
+                profile,
+                env_file,
+                show_host,
+            } => {
                 let (name, prof) = resolve_profile(&ProfileOverrides {
                     profile,
                     env_file,
                     ..Default::default()
                 })?;
-                let detail = auth::verify_profile(&name, &prof, cancelled).await?;
+                let detail = auth::verify_profile(&name, &prof, cancelled, show_host).await?;
                 println!("grasp doctor OK [{name}]: {detail}");
                 Ok(ExitCode::SUCCESS)
             }
@@ -426,7 +457,8 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             } => {
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
                 let fs_policy = policy.into_policy()?;
-                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())?;
+                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
+                    .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
                 let inv = repo.inventory(list, |_| {});
                 match format {
                     OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&inv)?),
@@ -564,20 +596,85 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         trace,
     ));
 
-    let show_progress = std::io::stdout().is_terminal()
+    let is_tty = std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal()
         && std::env::var_os("CI").is_none();
+    let progress_mode = cli.progress;
 
-    let result = retrieve(
+    let search_cancelled = cancelled.clone();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_task = if cli.timeout > 0 {
+        let flag = search_cancelled.clone();
+        let to_flag = timed_out.clone();
+        let secs = cli.timeout;
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            to_flag.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Relaxed);
+        }))
+    } else {
+        None
+    };
+
+    // Emit periodic non-TTY heartbeat on stderr every 5s so coding agents know grasp is working
+    // instead of assuming a 30-90s search hung.
+    let heartbeat_done = Arc::new(AtomicBool::new(false));
+    let heartbeat_task = match progress_mode {
+        ProgressArg::Off => None,
+        ProgressArg::Auto if is_tty => None,
+        ProgressArg::Auto | ProgressArg::Plain | ProgressArg::Json => {
+            let done = heartbeat_done.clone();
+            let eval_ref = evaluator.clone();
+            let as_json = matches!(progress_mode, ProgressArg::Json);
+            Some(tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+                tick.tick().await; // skip t=0
+                loop {
+                    tick.tick().await;
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let m = eval_ref.metrics();
+                    let secs = started.elapsed().as_secs();
+                    if as_json {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{}",
+                            serde_json::json!({
+                                "event": "progress",
+                                "elapsed_s": secs,
+                                "requests": m.requests,
+                                "cache_hits": m.cache_hits,
+                                "input_tokens": m.input_tokens,
+                            })
+                        );
+                    } else {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "grasp: searching... {}s ({} model calls, {} cache hits)",
+                            secs,
+                            m.requests,
+                            m.cache_hits
+                        );
+                    }
+                    let _ = std::io::stderr().flush();
+                }
+            }))
+        }
+    };
+
+    let show_tty_progress = matches!(progress_mode, ProgressArg::Auto) && is_tty;
+    let mut result = retrieve(
         SearchOptions {
             root,
             query,
             policy,
         },
         evaluator,
-        cancelled.clone(),
+        search_cancelled,
         |snap| {
-            if show_progress {
+            if show_tty_progress {
                 let _ = write!(
                     std::io::stderr(),
                     "\rgrasp: {} files scanned, {} KiB, {} model calls...",
@@ -591,7 +688,22 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
     )
     .await?;
 
-    if show_progress {
+    heartbeat_done.store(true, Ordering::Relaxed);
+    if let Some(h) = heartbeat_task {
+        h.abort();
+    }
+    if let Some(t) = timeout_task {
+        t.abort();
+    }
+    if timed_out.load(Ordering::Relaxed) {
+        result.status = RetrievalStatus::Incomplete;
+        result.issues.push(grasp_core::types::IssueCount {
+            kind: "timeout".to_string(),
+            count: 1,
+        });
+    }
+
+    if show_tty_progress {
         let _ = write!(std::io::stderr(), "\r\x1b[2K");
         let _ = std::io::stderr().flush();
     }
@@ -621,7 +733,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
 fn run_profiles(action: ProfileAction) -> Result<()> {
     let mut cfg = load_app_config()?;
     match action {
-        ProfileAction::List => {
+        ProfileAction::List { show_host } => {
             if cfg.profiles.is_empty() {
                 println!(
                     "No profiles configured in {}. Run `grasp auth` or set TYPESAFE_API_KEY / OPENROUTER_API_KEY.",
@@ -637,9 +749,13 @@ fn run_profiles(action: ProfileAction) -> Result<()> {
                         format!("openai-chat/{}", p.scoring_mode.as_str())
                     }
                 };
+                let host = if show_host {
+                    p.display_host()
+                } else {
+                    p.display_host_masked()
+                };
                 println!(
-                    "{marker} {name}  ({proto}, {}, model={}, auth={})",
-                    p.display_host(),
+                    "{marker} {name}  ({proto}, {host}, model={}, auth={})",
                     p.model,
                     p.auth.as_str()
                 );

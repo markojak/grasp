@@ -372,6 +372,40 @@ export function testVerifySession() {
             .any(|f| f.path == "packages/auth/src/session.ts")
     );
 
+    // Verify AGENTS.md is STILL discovered even when --only code filters out docs.
+    let code_only_policy = FilesystemPolicy {
+        only: [grasp_core::file_types::FileType::Code].into_iter().collect(),
+        ..Default::default()
+    };
+    let code_only_eval = Arc::new(Evaluator::new(
+        "code-only".into(),
+        h_profile.clone(),
+        code_only_policy.fingerprint(),
+        Arc::new(SyntheticBackend),
+        None,
+        None,
+    ));
+    let res_co = retrieve(
+        SearchOptions {
+            root: repo_dir.path().to_path_buf(),
+            query: "Where is the session token verified?".into(),
+            policy: code_only_policy,
+        },
+        code_only_eval,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        res_co
+            .repository_context
+            .instruction_files
+            .contains(&"AGENTS.md".to_string()),
+        "AGENTS.md must still be found under --only code, got {:?}",
+        res_co.repository_context.instruction_files
+    );
+
     // Verify provider failure injection marks result Incomplete cleanly without panicking.
     struct FailingBackend;
     #[async_trait]
