@@ -304,9 +304,8 @@ pub fn render_result_text(
         })
         .collect();
 
-    // Fair two-pass per-file source budget: Pass 1 gives every file with excerpts a guaranteed
-    // slice so early large files never starve later files (e.g. build-set.ts, main.rs); Pass 2
-    // distributes any remaining budget in rank order.
+    // Pass 1: strict fair-share allocation (<= fair_quota per file so NO file in the top-K
+    // ever starves to 0 bytes; leftover bytes flow in Pass 2 by global score order).
     let files_with_excerpts = rendered_per_file
         .iter()
         .filter(|v| !v.is_empty())
@@ -315,7 +314,7 @@ pub fn render_result_text(
     let fair_quota = if remaining == usize::MAX {
         usize::MAX
     } else {
-        (remaining / files_with_excerpts).clamp(2_800, 6_500)
+        (remaining / files_with_excerpts).max(2_200)
     };
 
     let mut kept_flags: Vec<Vec<bool>> = rendered_per_file
@@ -381,13 +380,9 @@ pub fn render_result_text(
                     .then_with(|| a.cmp(&b))
             });
         }
-        let soft_cap = if fair_quota == usize::MAX {
-            usize::MAX
-        } else if fi < 3 {
-            fair_quota.saturating_mul(2)
-        } else {
-            fair_quota
-        };
+        // Strictly respect `fair_quota` in Pass 1 (always allowing the single #1 block even if
+        // slightly larger than fair_quota) so later files NEVER starve to `source omitted`;
+        // additional blocks from large core files get filled in Pass 2 by global score order.
         for (rank_in_file, bi) in order.into_iter().enumerate() {
             let bytes = blocks[bi].1.len();
             let src_ref = blocks[bi].1.as_str();
@@ -397,17 +392,13 @@ pub fn render_result_text(
                 continue;
             }
             let is_bp = looks_like_boilerplate_block(src_ref);
-            // Once a file already has executable code kept in Pass 1, defer pure boilerplate
-            // and lower-scoring fragments to Pass 2 so every file's top-ranked functions get
-            // guaranteed budget first.
             if is_bp && used_in_file > 0 {
                 continue;
             }
             if rank_in_file >= 3 && used_in_file > 0 && block_scores[fi][bi] < 24.0 {
                 continue;
             }
-            let limit = if is_bp { fair_quota } else { soft_cap };
-            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= limit) {
+            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {
                 kept_flags[fi][bi] = true;
                 used_in_file += bytes;
                 if remaining != usize::MAX {
@@ -583,21 +574,31 @@ pub fn render_result_text(
             "locations only"
         };
         // Truth-in-advertising inline symbols: when source is shown below, list ONLY symbols
-        // whose range overlaps the actually shown excerpts so agents never assume an omitted
-        // function's body was already included.
+        // whose range overlaps the actually shown excerpts, preferring exported entry points
+        // over private leaf helpers so module headlines accurately reflect the file's API.
         let top_syms: Vec<String> = if !excerpts.is_empty() {
-            file.leads
+            let mut matching: Vec<(bool, f64, String)> = file
+                .leads
                 .iter()
-                .filter(|l| {
-                    l.name != "source"
-                        && l.name != "imports"
-                        && excerpts
-                            .iter()
-                            .any(|(ex, _)| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                .filter_map(|l| {
+                    if l.name == "source" || l.name == "imports" {
+                        return None;
+                    }
+                    let ex_src = excerpts
+                        .iter()
+                        .find(|(ex, _)| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                        .map(|(_, s)| s.as_str())?;
+                    let is_pub = looks_like_exported_entry(ex_src)
+                        && !l.name.ends_with(".new")
+                        && !l.name.ends_with(".default");
+                    Some((is_pub, l.score, inline_label(&l.name)))
                 })
-                .take(3)
-                .map(|l| inline_label(&l.name))
-                .collect()
+                .collect();
+            matching.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            matching.into_iter().take(3).map(|(_, _, n)| n).collect()
         } else {
             file.leads
                 .iter()

@@ -1511,8 +1511,12 @@ where
 
     // -------------------------------------------------------------------------
     // Stage 4: Contextual follow-up pass on top-K files with deterministic donors
+    // (Skip in Hybrid when >= 4 files already produced strong verbatim excerpts,
+    // avoiding serial tail latency on already well-covered queries.)
     // -------------------------------------------------------------------------
-    if !stop && !cancelled.load(Ordering::Relaxed) && deep_count > 1 {
+    let strong_stage3_files = files.values().filter(|f| !f.excerpts.is_empty()).count();
+    let skip_followup = strategy == RetrievalStrategy::Hybrid && strong_stage3_files >= 4;
+    if !stop && !skip_followup && !cancelled.load(Ordering::Relaxed) && deep_count > 1 {
         let mut donor_paths: Vec<String> = group_counts.keys().cloned().collect();
         donor_paths.sort_by(|a, b| {
             group_counts
