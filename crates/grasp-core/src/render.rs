@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 24_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 20_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -470,7 +470,7 @@ pub fn render_result_text(
                 if !kept_flags[fi][bi]
                     && !is_stub
                     && !looks_like_boilerplate_block(src)
-                    && block_scores[fi][bi] >= 34.0
+                    && block_scores[fi][bi] >= 36.0
                 {
                     candidates.push((fi, bi, block_scores[fi][bi]));
                 }
@@ -603,7 +603,7 @@ pub fn render_result_text(
             String::new()
         };
         lines.push(format!(
-            "Source budget: {omitted_count} file(s) had extra excerpts omitted under source cap{loc_part} (all symbol locations remain available)."
+            "Source budget: {omitted_count} file(s) had extra excerpts omitted under source cap{loc_part} (relevant symbol locations remain available)."
         ));
     }
     for w in &result.warnings {
@@ -662,7 +662,8 @@ pub fn render_result_text(
                     let is_pub = looks_like_exported_entry(ex_src)
                         && !l.name.ends_with(".new")
                         && !l.name.ends_with(".default");
-                    Some((is_pub, l.score, inline_label(&l.name)))
+                    let label = format!("{}@{}-{}", inline_label(&l.name), l.start_line, l.end_line);
+                    Some((is_pub, l.score, label))
                 })
                 .collect();
             matching.sort_by(|a, b| {
@@ -675,7 +676,7 @@ pub fn render_result_text(
                 .iter()
                 .filter(|l| l.name != "source" && l.name != "imports")
                 .take(3)
-                .map(|l| inline_label(&l.name))
+                .map(|l| format!("{}@{}-{}", inline_label(&l.name), l.start_line, l.end_line))
                 .collect()
         };
         let sym_hint = if top_syms.is_empty() {

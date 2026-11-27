@@ -2260,7 +2260,7 @@ where
     let omitted_candidates = candidates.len().saturating_sub(final_files.len());
     let mut overflow_all: Vec<&Candidate> = candidates
         .values()
-        .filter(|c| !returned_paths.contains(c.path.as_str()))
+        .filter(|c| !returned_paths.contains(c.path.as_str()) && c.score >= thresholds.admit + 0.12)
         .collect();
     overflow_all.sort_by(|a, b| {
         b.score
@@ -2288,6 +2288,7 @@ where
                         && u.name != "source"
                         && u.name != "imports"
                         && !u.name.ends_with(".imports")
+                        && u.range.end_line > u.range.start_line
                 })
                 .map(|u| {
                     let u_low = u.name.to_lowercase();
@@ -2660,7 +2661,31 @@ fn promote_intra_file_call_graph(
                 }
             }
             if best_hits >= 2 {
-                let ws = s + best_off;
+                let mut ws = s + best_off;
+                // Walk start backwards up to 14 lines to a clean top-level statement boundary
+                // so partial windows never open mid-`else` or mid-expression.
+                let min_ws = ws.saturating_sub(14).max(s);
+                while ws > min_ws {
+                    let prev_trimmed = file_lines
+                        .get(ws.saturating_sub(2))
+                        .map(|l| l.trim())
+                        .unwrap_or("");
+                    let cur_trimmed = file_lines
+                        .get(ws.saturating_sub(1))
+                        .map(|l| l.trim())
+                        .unwrap_or("");
+                    let clean_start = !cur_trimmed.starts_with('}')
+                        && !cur_trimmed.starts_with("else")
+                        && !cur_trimmed.starts_with('.')
+                        && (prev_trimmed.is_empty()
+                            || prev_trimmed.ends_with(';')
+                            || prev_trimmed.ends_with('}')
+                            || prev_trimmed.starts_with("//"));
+                    if clean_start {
+                        break;
+                    }
+                    ws -= 1;
+                }
                 let mut we = (ws + win_len - 1).min(e);
                 // Extend up to 14 lines to finish an open statement or block cleanly so
                 // excerpts never stop mid-call (e.g. halfway through `Evaluator::new(`).
