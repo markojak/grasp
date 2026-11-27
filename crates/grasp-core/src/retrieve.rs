@@ -2494,8 +2494,8 @@ fn promote_intra_file_call_graph(
     }
 
     // Pass B: promote same-file callers of selected symbols AND functions calling exported
-    // symbols from other returned files (e.g. a file reader invoking a returned secret scanner,
-    // or an error formatter invoking a returned redactor).
+    // symbols from other returned files (including giant orchestrator functions > 200 lines,
+    // extracted as a tight 65-line window around their peer-symbol call sites!).
     let selected_short_names: Vec<String> = fe
         .leads
         .iter()
@@ -2507,11 +2507,10 @@ fn promote_intra_file_call_graph(
         .map(|l| short_name(&l.name))
         .filter(|sn| sn.len() >= 5)
         .collect();
-    let mut caller_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+    let mut caller_hits: Vec<(String, usize, usize, usize, bool)> = Vec::new();
     for (name, &(s, e)) in &decls {
         if overlaps_existing(&fe.excerpts, s, e)
             || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
-            || e.saturating_sub(s) > 200
             || !is_executable(s, e)
         {
             continue;
@@ -2525,19 +2524,79 @@ fn promote_intra_file_call_graph(
             .count();
         let peer_calls = peer_syms
             .iter()
-            .filter(|ps| body.contains(&format!("{ps}(")))
+            .filter(|ps| body.contains(&format!("{ps}(")) || body.contains(&format!("{ps}::")))
             .count();
         let total_calls = intra_calls + peer_calls * 2;
-        if intra_calls >= 2 || peer_calls >= 1 || (intra_calls == 1 && e.saturating_sub(s) <= 45) {
-            caller_hits.push((name.clone(), s, e, total_calls));
+        let span_len = e.saturating_sub(s);
+        if span_len <= 200 {
+            if intra_calls >= 2 || peer_calls >= 1 || (intra_calls == 1 && span_len <= 45) {
+                caller_hits.push((name.clone(), s, e, total_calls, false));
+            }
+        } else if peer_calls >= 2 {
+            // Giant orchestrator (e.g. `main::run`, `streamChat`): extract a 65-line window
+            // centered on the highest concentration of peer-symbol call sites!
+            let decl_lines = &file_lines[lo..hi];
+            let win_len = 65usize.min(decl_lines.len());
+            let mut best_off = 0usize;
+            let mut best_hits = 0usize;
+            for cand in 0..=decl_lines.len().saturating_sub(win_len) {
+                let win_text = decl_lines[cand..cand + win_len].join("\n");
+                let hits = peer_syms
+                    .iter()
+                    .filter(|ps| {
+                        win_text.contains(&format!("{ps}("))
+                            || win_text.contains(&format!("{ps}::"))
+                    })
+                    .count();
+                if hits > best_hits {
+                    best_hits = hits;
+                    best_off = cand;
+                }
+            }
+            if best_hits >= 2 {
+                let ws = s + best_off;
+                let we = (ws + win_len - 1).min(e);
+                caller_hits.push((name.clone(), ws, we, total_calls, true));
+            }
         }
     }
     caller_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-    for (name, s, e, _) in caller_hits.into_iter().take(2) {
-        promoted.push((name, s, e, 0.94));
+    let mut added_partial = false;
+    for (name, s, e, _, is_partial) in caller_hits.into_iter().take(2) {
+        if is_partial {
+            let lo = s.saturating_sub(1).min(file_lines.len());
+            let hi = e.min(file_lines.len());
+            let snippet = file_lines[lo..hi].join("\n");
+            if !snippet.trim().is_empty() {
+                added_partial = true;
+                fe.excerpts.push(crate::types::Excerpt {
+                    start_line: s,
+                    end_line: e,
+                    source: snippet,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                    partial: true,
+                });
+                let (full_s, full_e) = decls.get(&name).copied().unwrap_or((s, e));
+                if let Some(existing) = fe.leads.iter_mut().find(|l| l.name == name) {
+                    existing.score = existing.score.max(0.94);
+                } else {
+                    fe.leads.push(crate::types::ReadingLead {
+                        name,
+                        start_line: full_s,
+                        end_line: full_e,
+                        source_byte_start: None,
+                        source_byte_end: None,
+                        score: 0.94,
+                    });
+                }
+            }
+        } else {
+            promoted.push((name, s, e, 0.94));
+        }
     }
 
-    if promoted.is_empty() {
+    if promoted.is_empty() && !added_partial {
         return;
     }
     for (name, s, e, sc) in promoted {

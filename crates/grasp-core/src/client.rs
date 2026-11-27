@@ -1013,7 +1013,16 @@ impl Evaluator {
                 Ok(resp)
             }
             Err(err) => {
-                if !matches!(err, EvalError::RequestLimit | EvalError::Cancelled) {
+                // Only count requests that actually received an HTTP response from the provider
+                // (avoid reporting e.g. "16 model calls, 0 input tokens" on local DNS failures).
+                let got_http_status = matches!(
+                    err,
+                    EvalError::Authentication { .. }
+                        | EvalError::PayloadTooLarge { .. }
+                        | EvalError::EndpointOffline(_)
+                        | EvalError::Provider { status: Some(_), .. }
+                );
+                if got_http_status {
                     self.requests.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(trace) = &self.trace {
