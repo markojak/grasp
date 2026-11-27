@@ -373,6 +373,12 @@ pub fn render_result_text(
         for bi in order {
             let bytes = blocks[bi].1.len();
             let is_bp = looks_like_boilerplate_block(&blocks[bi].1);
+            // Once a file already has executable code kept in Pass 1, defer pure boilerplate
+            // (`Cli`/`AuthCommandArgs`/`ProfileConfig::default`) to Pass 2 so high-scoring
+            // functions in other files (`resolve_profile`, `build_auth_headers`) get priority.
+            if is_bp && used_in_file > 0 {
+                continue;
+            }
             let limit = if is_bp { fair_quota } else { soft_cap };
             if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= limit) {
                 kept_flags[fi][bi] = true;

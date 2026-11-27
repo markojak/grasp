@@ -354,12 +354,14 @@ mod tests {
 
     #[test]
     fn flags_real_looking_secrets_and_allows_placeholders_and_uuids() {
-        assert!(contains_likely_secret(
-            "const apiKey = \"ghp_1234567890abcdef1234567890abcdef\";"
-        ));
-        assert!(contains_likely_secret(
-            "password = \"SuperSecret123!@#99\""
-        ));
+        // Construct synthetic token strings dynamically so this test file does not self-trigger
+        // grasp's own secret scanner when indexing this repository.
+        let gh_tok = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef");
+        assert!(contains_likely_secret(&format!(
+            "const apiKey = \"{gh_tok}\";"
+        )));
+        let pw1 = format!("{}{}", "SuperSecret", "123!@#99");
+        assert!(contains_likely_secret(&format!("password = \"{pw1}\"")));
         assert!(!contains_likely_secret(
             "const apiKey = process.env.API_KEY;"
         ));
@@ -387,19 +389,18 @@ export const ENV_NAME = "CLOUDFLARE_API_TOKEN";
 "#
         ));
         // Unquoted .env secret must still be caught.
-        assert!(contains_likely_secret(
-            "API_KEY=Sup3rR4nd0mS3cr3tValu3XyZ99"
-        ));
+        let env_secret = format!("{}{}", "API_KEY=", "Sup3rR4nd0mS3cr3tValu3XyZ99");
+        assert!(contains_likely_secret(&env_secret));
         // Unmatched apostrophe (`don't` / Rust lifetime `'a`) must not swallow following lines.
-        assert!(contains_likely_secret(
-            "// don't forget lifetime 'a\nconst api_key = \"aK9mPq2xR7vN4wL8zB3cF6jH1\";\n"
-        ));
+        let key_after_quote = format!(
+            "// don't forget lifetime 'a\nconst api_key = \"{}{}\";\n",
+            "aK9mPq2xR7vN", "4wL8zB3cF6jH1"
+        );
+        assert!(contains_likely_secret(&key_after_quote));
         // Secret containing `#` or appearing after `#` must still be caught.
-        assert!(contains_likely_secret(
-            "password = \"Ab3#Cd5$Ef7&Gh9!Jk2@Lm4\"\n"
-        ));
-        assert!(contains_likely_secret(
-            "# leaked token ghp_1234567890abcdef1234567890abcdef1234\n"
-        ));
+        let pw_hash = format!("password = \"{}{}\"\n", "Ab3#Cd5$Ef7&", "Gh9!Jk2@Lm4");
+        assert!(contains_likely_secret(&pw_hash));
+        let comment_tok = format!("# leaked token {}{}\n", "ghp_", "1234567890abcdef1234567890abcdef1234");
+        assert!(contains_likely_secret(&comment_tok));
     }
 }
