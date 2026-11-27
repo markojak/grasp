@@ -846,10 +846,11 @@ pub fn find_discovered_symbol_peers(
         .collect();
 
     // 1. Harvest candidate domain identifiers from the top admitted files that share at least
-    //    one meaningful word/stem with the query (e.g. query "model output" -> `toModelOutput`,
-    //    query "secret" -> `contains_likely_secret`, query "gate" -> `__LGATE__` / `resolveGates`).
+    //    one meaningful word/stem with the query; boost identifiers that appear across >= 2
+    //    admitted files (strong cross-module protocol/hook signal like `toModelOutput`).
     let mut ident_scores: HashMap<String, f64> = HashMap::new();
-    for (path, hash) in admitted_files.iter().take(6) {
+    let mut ident_file_cnt: HashMap<String, usize> = HashMap::new();
+    for (path, hash) in admitted_files.iter().take(10) {
         let Some(snap) = repo.is_unchanged(path, hash) else {
             continue;
         };
@@ -884,9 +885,9 @@ pub fn find_discovered_symbol_peers(
             }
             if hits > 0 {
                 seen_in_file.insert(low);
-                // Prefer compound identifiers matching multiple query terms (e.g. `toModelOutput`, `budgetConversation`).
-                let bonus = match_w * (1.0 + 0.6 * hits.saturating_sub(1) as f64);
+                let bonus = match_w * (1.0 + 0.75 * hits.saturating_sub(1) as f64);
                 *ident_scores.entry(tok.to_string()).or_insert(0.0) += bonus;
+                *ident_file_cnt.entry(tok.to_string()).or_insert(0) += 1;
             }
         }
     }
@@ -894,13 +895,20 @@ pub fn find_discovered_symbol_peers(
     if ident_scores.is_empty() {
         return Vec::new();
     }
-    let mut top_idents: Vec<(String, f64)> = ident_scores.into_iter().collect();
+    let mut top_idents: Vec<(String, f64)> = ident_scores
+        .into_iter()
+        .map(|(tok, sc)| {
+            let fc = ident_file_cnt.get(&tok).copied().unwrap_or(1);
+            let multi_mult = if fc >= 2 { 1.8 } else { 1.0 };
+            (tok, sc * multi_mult)
+        })
+        .collect();
     top_idents.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    top_idents.truncate(12);
+    top_idents.truncate(20);
 
     let candidates: Vec<&String> = eligible_paths
         .iter()

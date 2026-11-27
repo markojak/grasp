@@ -563,7 +563,7 @@ where
                     &scored_file_paths,
                     &plan.all_eligible_paths,
                     &options.query,
-                    6,
+                    8,
                 );
                 for peer in sym_peers {
                     if scored_file_paths.insert(peer.clone()) {
@@ -1796,6 +1796,16 @@ where
         if is_eval && !asks_evals_final {
             role_adj -= 0.09;
         }
+        // Gently demote tiny constant-only / error-stub files (<= 25 lines, no substantive functions)
+        // so real domain implementations outrank single-constant or error-subclass files.
+        let is_tiny_stub_file = f.excerpts.is_empty()
+            && f.leads.len() <= 2
+            && f.leads
+                .iter()
+                .all(|l| l.end_line.saturating_sub(l.start_line) <= 12);
+        if is_tiny_stub_file && !is_doc {
+            role_adj -= 0.14;
+        }
         let base = match f.priority {
             Some(p) if max_decl > 0.0 => 0.38 * f.score + 0.32 * p + 0.30 * max_decl,
             Some(p) => 0.50 * f.score + 0.50 * p,
@@ -2050,11 +2060,39 @@ where
         }
         fe.leads.retain(|l| l.name != "imports" && !l.name.ends_with(".imports"));
         fe.leads = collapse_and_rank_leads(std::mem::take(&mut fe.leads));
-        // Zero-cost intra-file call-graph closure: when a file already has selected excerpts,
-        // promote directly-called same-file helper functions AND same-file orchestrator functions
-        // that call >= 2 already-selected symbols so end-to-end call chains stay intact.
+    }
+
+    // Collect top exported/domain symbols across all returned files for cross-file call-graph
+    // linkage (connects e.g. `secrets.rs::contains_likely_secret` -> `fs.rs::read_snapshot_inner`,
+    // `context-budget.ts::budgetConversation` -> `chat.ts:814`, `config.rs::resolve_profile` -> `main.rs`).
+    let cross_file_syms: Vec<(String, String)> = final_files
+        .iter()
+        .flat_map(|f| {
+            f.leads.iter().take(4).filter_map(move |l| {
+                let sn = l.name.rsplit(['.', ':']).next().unwrap_or(&l.name);
+                if sn.len() >= 6
+                    && !matches!(
+                        sn,
+                        "default" | "constructor" | "parse" | "format" | "render" | "handle"
+                    )
+                {
+                    Some((f.path.clone(), sn.to_string()))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+
+    for fe in &mut final_files {
+        // Zero-cost intra- & cross-file call-graph closure on files with Stage 3 excerpts.
         if !fe.excerpts.is_empty() && !fe.source_omitted {
-            promote_intra_file_call_graph(&repo, fe, asks_tests_final);
+            let peer_syms: Vec<&str> = cross_file_syms
+                .iter()
+                .filter(|(p, _)| p != &fe.path)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            promote_intra_file_call_graph(&repo, fe, asks_tests_final, &peer_syms);
         }
         fe.score = round4(fe.score);
         fe.priority = fe.priority.map(round4);
@@ -2063,17 +2101,15 @@ where
         }
     }
 
-    // Attach compact zero-cost excerpts around the top matched symbol (or highest query-matching
-    // 30-line window for config/YAML files) for files that had no Stage 3 excerpts:
+    // Attach compact zero-cost excerpts around the highest query- & cross-file-symbol-matching
+    // window inside the top declaration (or YAML/config file) for files without Stage 3 excerpts:
     // - On interrupted/bounded runs: top 5 files (up to 55 lines each)
-    // - On complete runs: files ranked #1..#10 that didn't undergo Stage 3 (up to 32 lines each)
-    //   so cross-package lifecycle files (workflows, release toggles, deploy modules) show real
-    //   readable evidence instead of bare `locations only`.
+    // - On complete runs: files ranked #1..#10 that didn't undergo Stage 3 (up to 36 lines each)
     let had_any_excerpts = final_files.iter().any(|f| !f.excerpts.is_empty());
     let bounded_run = !had_any_excerpts
         && (cancelled.load(Ordering::Relaxed) || issues.contains_key("request-limit"));
     let fallback_cap = if bounded_run { 5 } else { 10 };
-    let max_snippet_lines = if bounded_run { 54 } else { 32 };
+    let max_snippet_lines = if bounded_run { 54 } else { 36 };
     for fe in final_files.iter_mut().take(fallback_cap) {
         if !fe.excerpts.is_empty() || fe.source_omitted {
             continue;
@@ -2085,12 +2121,60 @@ where
         if file_lines.is_empty() {
             continue;
         }
+        let peer_syms: Vec<&str> = cross_file_syms
+            .iter()
+            .filter(|(p, _)| p != &fe.path)
+            .map(|(_, s)| s.as_str())
+            .collect();
+
         if let Some(top_lead) = fe.leads.first().cloned() {
-            let s = top_lead.start_line.clamp(1, file_lines.len());
-            let e = top_lead
-                .end_line
-                .min(s + max_snippet_lines)
-                .clamp(s, file_lines.len());
+            let decl_s = top_lead.start_line.clamp(1, file_lines.len());
+            let decl_e = top_lead.end_line.clamp(decl_s, file_lines.len());
+            let decl_len = decl_e.saturating_sub(decl_s) + 1;
+            let (s, e) = if decl_len <= max_snippet_lines + 4 {
+                (decl_s, decl_e)
+            } else {
+                // Giant function (e.g. 1,200-line handler or 2,000-line orchestrator): slide a
+                // window INSIDE [decl_s, decl_e] scoring both query terms and cross-file symbol
+                // calls so we land on the exact connecting lines instead of opening boilerplate!
+                let win_len = max_snippet_lines.min(decl_len);
+                let slice_lower: Vec<String> = file_lines[decl_s - 1..decl_e]
+                    .iter()
+                    .map(|l| l.to_lowercase())
+                    .collect();
+                let mut best_off = 0usize;
+                let mut best_sc = 0.0f64;
+                for cand in 0..=decl_len.saturating_sub(win_len) {
+                    let end = cand + win_len;
+                    let mut sc = 0.0f64;
+                    let mut distinct = 0usize;
+                    for qt in &query_terms {
+                        if qt.term.len() >= 3
+                            && slice_lower[cand..end]
+                                .iter()
+                                .any(|l| l.contains(&qt.term))
+                        {
+                            sc += qt.weight;
+                            distinct += 1;
+                        }
+                    }
+                    for &ps in &peer_syms {
+                        let ps_low = ps.to_lowercase();
+                        if slice_lower[cand..end].iter().any(|l| l.contains(&ps_low)) {
+                            sc += 3.5;
+                            distinct += 1;
+                        }
+                    }
+                    let total = sc * (1.0 + 0.25 * distinct.saturating_sub(1) as f64);
+                    if total > best_sc {
+                        best_sc = total;
+                        best_off = cand;
+                    }
+                }
+                let s = decl_s + best_off;
+                let e = (s + win_len - 1).min(decl_e);
+                (s, e)
+            };
             let snippet = file_lines[s - 1..e].join("\n");
             if !snippet.trim().is_empty() {
                 fe.excerpts.push(crate::types::Excerpt {
@@ -2099,12 +2183,12 @@ where
                     source: snippet,
                     source_byte_start: None,
                     source_byte_end: None,
-                    partial: e < top_lead.end_line,
+                    partial: s > decl_s || e < decl_e,
                 });
             }
         } else if !query_terms.is_empty() {
             // Non-AST config/YAML files (e.g. `.github/workflows/*.yml`, `wrangler.jsonc`):
-            // extract the highest query-matching 32-line window.
+            // extract the highest query-matching window.
             let win_len = max_snippet_lines.min(file_lines.len());
             let lower_lines: Vec<String> = file_lines.iter().map(|l| l.to_lowercase()).collect();
             let mut best_s = 0usize;
@@ -2214,10 +2298,15 @@ where
     })
 }
 
-/// Zero-cost intra-file call-graph closure: promotes directly-called helper functions
-/// (1- and 2-hop callees) and same-file orchestrators calling >= 2 already-selected
-/// functions so end-to-end call chains inside a file never miss connecting glue.
-fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, asks_tests: bool) {
+/// Zero-cost intra- & cross-file call-graph closure: promotes directly-called helper functions
+/// (1- and 2-hop callees), same-file callers of top selected symbols, and functions that call
+/// exported symbols defined in other returned files so end-to-end call chains stay intact.
+fn promote_intra_file_call_graph(
+    repo: &RepoFilesystem,
+    fe: &mut FileEvidence,
+    asks_tests: bool,
+    peer_syms: &[&str],
+) {
     let SnapshotOutcome::Ok(snap) = repo.read_snapshot_for_leads(&fe.path) else {
         return;
     };
@@ -2324,7 +2413,9 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
         }
     }
 
-    // Pass B: promote a same-file orchestrator function that calls >= 2 already-selected symbols.
+    // Pass B: promote same-file callers of selected symbols AND functions calling exported
+    // symbols from other returned files (e.g. a file reader invoking a returned secret scanner,
+    // or an error formatter invoking a returned redactor).
     let selected_short_names: Vec<String> = fe
         .leads
         .iter()
@@ -2336,34 +2427,34 @@ fn promote_intra_file_call_graph(repo: &RepoFilesystem, fe: &mut FileEvidence, a
         .map(|l| short_name(&l.name))
         .filter(|sn| sn.len() >= 5)
         .collect();
-    if selected_short_names.len() >= 2 {
-        let mut best_caller: Option<(String, usize, usize, usize)> = None;
-        for (name, &(s, e)) in &decls {
-            if overlaps_existing(&fe.excerpts, s, e)
-                || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
-                || e.saturating_sub(s) > 200
-                || !is_executable(s, e)
-            {
-                continue;
-            }
-            let lo = s.saturating_sub(1).min(file_lines.len());
-            let hi = e.min(file_lines.len());
-            let body = file_lines[lo..hi].join("\n");
-            let calls = selected_short_names
-                .iter()
-                .filter(|sn| body.contains(&format!("{sn}(")))
-                .count();
-            if calls >= 2
-                && best_caller
-                    .as_ref()
-                    .is_none_or(|b| calls > b.3)
-            {
-                best_caller = Some((name.clone(), s, e, calls));
-            }
+    let mut caller_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+    for (name, &(s, e)) in &decls {
+        if overlaps_existing(&fe.excerpts, s, e)
+            || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
+            || e.saturating_sub(s) > 200
+            || !is_executable(s, e)
+        {
+            continue;
         }
-        if let Some((name, s, e, _)) = best_caller {
-            promoted.push((name, s, e, 0.94));
+        let lo = s.saturating_sub(1).min(file_lines.len());
+        let hi = e.min(file_lines.len());
+        let body = file_lines[lo..hi].join("\n");
+        let intra_calls = selected_short_names
+            .iter()
+            .filter(|sn| body.contains(&format!("{sn}(")))
+            .count();
+        let peer_calls = peer_syms
+            .iter()
+            .filter(|ps| body.contains(&format!("{ps}(")))
+            .count();
+        let total_calls = intra_calls + peer_calls * 2;
+        if intra_calls >= 2 || peer_calls >= 1 || (intra_calls == 1 && e.saturating_sub(s) <= 45) {
+            caller_hits.push((name.clone(), s, e, total_calls));
         }
+    }
+    caller_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
+    for (name, s, e, _) in caller_hits.into_iter().take(2) {
+        promoted.push((name, s, e, 0.94));
     }
 
     if promoted.is_empty() {
