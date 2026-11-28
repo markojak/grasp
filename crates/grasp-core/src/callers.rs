@@ -531,6 +531,8 @@ pub struct SymbolImpact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpanded_wrappers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpanded_depth3_wrappers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexports: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_mentions: Vec<String>,
@@ -1469,6 +1471,7 @@ fn find_symbol_impact_with_inventory(
     let mut transitive_callers = Vec::new();
     let mut depth3_callers = Vec::new();
     let mut unexpanded_wrappers = Vec::new();
+    let mut unexpanded_depth3_wrappers = Vec::new();
     if depth >= 2 {
         // Track `(wrapper_name, origin_pkg, origin_path)` deduplicated by `(name, origin_path)`
         // so same-named local wrappers in distinct apps (e.g. `office-dash` AND `americabydesign-gov`
@@ -1645,12 +1648,28 @@ fn find_symbol_impact_with_inventory(
                     .iter()
                     .any(|d| d.package != origin_pkg && d.kind == "definition");
                 if has_cross_pkg_def_collision && !origin_leaf.is_empty() && origin_pkg.starts_with("packages/") {
+                    let origin_import_tok = format!("/{origin_leaf}");
+                    let shadow_files: HashSet<String> = w_sw
+                        .definitions
+                        .iter()
+                        .filter(|d| d.package != origin_pkg && d.kind == "definition")
+                        .map(|d| d.path.clone())
+                        .collect();
                     w_sw.sites.retain(|s| {
                         if s.package == origin_pkg {
                             return true;
                         }
+                        if shadow_files.contains(&s.path) {
+                            return false;
+                        }
                         repo.read_scan_text(&s.path, MAX_CALLER_FILE_BYTES)
-                            .is_some_and(|ftxt| ftxt.contains(origin_leaf))
+                            .is_some_and(|ftxt| {
+                                ftxt.lines().any(|l| {
+                                    let t = l.trim();
+                                    (t.starts_with("import ") || t.contains(" from "))
+                                        && t.contains(&origin_import_tok)
+                                })
+                            })
                     });
                 }
                 w_sw.total_sites = w_sw.sites.len();
@@ -1702,15 +1721,17 @@ fn find_symbol_impact_with_inventory(
                                     s.path.clone(),
                                     parent_cond_key.clone(),
                                 ));
-                                if d3_wrappers.len() >= 10 {
-                                    break;
-                                }
                             }
                         }
                     }
-                    if d3_wrappers.len() >= 10 {
-                        break;
-                    }
+                }
+                const MAX_D3_WRAPPERS: usize = 16;
+                if d3_wrappers.len() > MAX_D3_WRAPPERS {
+                    unexpanded_depth3_wrappers = d3_wrappers
+                        .split_off(MAX_D3_WRAPPERS)
+                        .into_iter()
+                        .map(|(w, _, _, _)| w)
+                        .collect();
                 }
                 if !d3_wrappers.is_empty() {
                     let mut per_d3: HashMap<String, Vec<String>> = HashMap::new();
@@ -1807,8 +1828,25 @@ fn find_symbol_impact_with_inventory(
                             }
                             w_sw.sites.retain(|s| keep_files.contains(&s.path));
                         }
-                        // Static conditional-metadata reachability check (e.g. `wrapPOST` -> `turnstile:`):
-                        if let Some(key) = &cond_key {
+                        // Static conditional-metadata reachability check ONLY for specific non-generic
+                        // metadata keys (e.g. `turnstile`, `cache`, NOT generic `enabled`) AND ONLY when
+                        // the wrapper `w` actually accepts `metadata` or `options` (never falsely marking
+                        // helpers that hardcode `{ enabled: true }` inside their own body unreachable!).
+                        let wrapper_takes_meta = repo
+                            .read_scan_text(&origin_path, 256_000)
+                            .is_some_and(|ot| {
+                                ot.lines().any(|l| {
+                                    l.contains(&w)
+                                        && (l.contains("metadata") || l.contains("options"))
+                                })
+                            });
+                        if let Some(key) = &cond_key
+                            && wrapper_takes_meta
+                            && !matches!(
+                                key.as_str(),
+                                "enabled" | "disabled" | "active" | "flag" | "config"
+                            )
+                        {
                             let call_sites: Vec<&CallSite> = w_sw
                                 .sites
                                 .iter()
@@ -2124,6 +2162,7 @@ fn find_symbol_impact_with_inventory(
         transitive_callers,
         depth3_callers,
         unexpanded_wrappers,
+        unexpanded_depth3_wrappers,
         reexports,
         config_mentions,
         related_hook_impls,
@@ -2569,6 +2608,14 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             "Unexpanded depth-2 wrappers ({} additional — run `grasp callers <NAME>` if needed): {}",
             impact.unexpanded_wrappers.len(),
             impact.unexpanded_wrappers.join(", ")
+        ));
+    }
+    if !impact.unexpanded_depth3_wrappers.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Unexpanded depth-3 wrappers ({} additional — run `grasp callers <NAME>` if needed): {}",
+            impact.unexpanded_depth3_wrappers.len(),
+            impact.unexpanded_depth3_wrappers.join(", ")
         ));
     }
     lines.push("End impact.".into());

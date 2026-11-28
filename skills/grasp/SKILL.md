@@ -9,18 +9,18 @@ Unified semantic code retrieval + instant AST-enriched symbol impact, caller, an
 
 ## Instant Zero-Model-Call Commands (`~100 ms–1 s` even on 97k-file repos)
 
-1. **Full symbol definition + 100% callers + string-literal bindings + barrel re-exports + configs + docs + tests + `AGENTS.md` (single repo walk for comma-separated symbols + `--grep` + `--docs`!):**
+1. **Full symbol definition + 100% callers + string-literal bindings + barrel re-exports + configs + docs + tests + `AGENTS.md` (single repo walk for comma-separated symbols + `--grep` + `--docs` + `-g` globs!):**
    ```sh
    grasp impact verifyTurnstile . --depth 2 --grep 'cf-turnstile-response' --docs  # complete refactor audit in 1 call!
-   grasp impact receive_fd,receive_fd_replace . --depth 2                          # single-walk multi-symbol impact!
+   grasp impact receive_fd,receive_fd_replace . --depth 2 --comments               # single-walk multi-symbol impact + comments!
    grasp def verifyTurnstile . --max-def-lines 0                                   # full untruncated definition body
-   grasp callers receive_fd .                                                      # 100% code sites + string-literal bindings
+   grasp callers receive_fd,receive_fd_replace . --comments                        # single-pass multi-symbol 100% code sites + strings
    grasp callers receive_fd . --format grep                                        # compact `path:line: [enclosing] (kind): snippet`
    ```
-2. **AST-enriched regex search across code, configs, JSON, `.hbs` templates, `.env.example`, and optional `--docs`:**
+2. **AST-enriched regex search across code, configs, JSON, `.hbs` templates, `.env.example`, `.agents/`, and optional `--docs` / `-g` globs:**
    ```sh
-   grasp grep "turnstile\s*:" .                # enclosing function + code/string/comment tags + package counts + AGENTS.md
-   grasp grep "EnvValidationError" . --format grep
+   grasp grep "turnstile\s*:" . -g '*.ts' -g '!*.test.*'  # enclosing function + code/template/string/comment tags + AGENTS.md
+   grasp grep "EnvValidationError" . --code-only --format grep
    ```
 3. **Repository scouting:**
    ```sh
