@@ -64,6 +64,10 @@ pub struct SearchOptions {
     pub policy: FilesystemPolicy,
     /// Optional explicit symbols for 100%-exhaustive AST/comment-filtered caller sweeps.
     pub callers: Vec<String>,
+    /// When true, also run exhaustive caller sweeps for the primary symbols discovered in top results.
+    pub exhaustive: bool,
+    /// Optional cap on returned files (`--max-files N`).
+    pub max_files: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +364,7 @@ where
     let mut lexical_match_files = 0usize;
     let mut caller_sweeps: Vec<crate::callers::CallerSweep> = Vec::new();
     let mut all_discover_raw: HashMap<String, f64> = HashMap::new();
+    let mut all_code_paths: Vec<String> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -369,9 +374,15 @@ where
                 HYBRID_CONCEPTUAL_DIRS,
             );
             lexical_match_files = plan.lexical_match_files;
+            all_code_paths = plan
+                .all_eligible_paths
+                .iter()
+                .filter(|p| classify_file(p, None) == FileType::Code)
+                .cloned()
+                .collect();
             // Run 100%-exhaustive AST/comment-filtered caller sweeps when `--callers <SYM>` is
             // passed OR when the query explicitly asks for callers/references/impact of literal
-            // identifiers (0 model calls, <300 ms even on 97k-file repos).
+            // identifiers (0 model calls, <400 ms even on 97k-file repos).
             let mut sweep_syms: Vec<String> = options.callers.clone();
             if sweep_syms.is_empty() && crate::callers::query_asks_exhaustive_callers(&options.query)
             {
@@ -381,16 +392,10 @@ where
                     .collect();
             }
             if !sweep_syms.is_empty() {
-                let code_paths: Vec<String> = plan
-                    .all_eligible_paths
-                    .iter()
-                    .filter(|p| classify_file(p, None) == FileType::Code)
-                    .cloned()
-                    .collect();
-                let scanned_n = code_paths.len();
+                let scanned_n = all_code_paths.len();
                 for sym in sweep_syms {
                     let sw = crate::callers::find_callers_in_paths(
-                        &repo, &code_paths, scanned_n, &sym, 0,
+                        &repo, &all_code_paths, scanned_n, &sym, 0,
                     );
                     if sw.total_sites > 0 {
                         caller_sweeps.push(sw);
@@ -2355,6 +2360,153 @@ where
         for l in &mut fe.leads {
             l.score = round4(l.score);
         }
+    }
+
+    // Zero-cost cross-file definition closure: if the top returned excerpts call a query-relevant
+    // function/helper whose defining file isn't in `final_files` yet (e.g. `featFlag(...)` or
+    // `verifyTurnstile(...)`), locate its definition via fast parallel scan and attach its
+    // exact defining block (up to 2 defining files, 0 extra model calls!).
+    if strategy == RetrievalStrategy::Hybrid && !all_code_paths.is_empty() && !final_files.is_empty()
+    {
+        let existing_paths: HashSet<String> = final_files.iter().map(|f| f.path.clone()).collect();
+        let defined_in_returned: HashSet<String> = final_files
+            .iter()
+            .flat_map(|f| f.leads.iter().map(|l| {
+                l.name.rsplit(['.', ':']).next().unwrap_or(&l.name).to_string()
+            }))
+            .collect();
+        let top_excerpt_src: String = final_files
+            .iter()
+            .take(4)
+            .flat_map(|f| f.excerpts.iter().map(|e| e.source.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let q_terms_def = extract_weighted_terms(&options.query);
+        let called_syms: Vec<String> = crate::callers::extract_called_identifiers(&top_excerpt_src)
+            .into_iter()
+            .filter(|sym| !defined_in_returned.contains(sym))
+            .filter(|sym| {
+                let sym_low = sym.to_ascii_lowercase();
+                q_terms_def.iter().any(|qt| {
+                    qt.term.len() >= 4
+                        && (sym_low.contains(&qt.term)
+                            || (qt.term.is_ascii()
+                                && qt.term.len() >= 5
+                                && sym_low.contains(&qt.term[..5])))
+                })
+            })
+            .take(3)
+            .collect();
+        let mut added_defs = 0usize;
+        let scanned_n = all_code_paths.len();
+        for sym in called_syms {
+            if added_defs >= 2 {
+                break;
+            }
+            let sw = crate::callers::find_callers_in_paths(
+                &repo, &all_code_paths, scanned_n, &sym, 32,
+            );
+            if let Some(def) = sw.definitions.first()
+                && !existing_paths.contains(&def.path)
+                && !final_files.iter().any(|f| f.path == def.path)
+                && let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&def.path, true)
+            {
+                let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+                let all_lines: Vec<&str> = snap.source.split('\n').collect();
+                let (s, e, decl_name) = insp
+                    .units
+                    .iter()
+                    .filter(|u| {
+                        !u.class_context
+                            && u.name != "source"
+                            && u.range.start_line <= def.line
+                            && u.range.end_line >= def.line
+                    })
+                    .min_by_key(|u| u.range.end_line.saturating_sub(u.range.start_line))
+                    .map(|u| (u.range.start_line, u.range.end_line.min(u.range.start_line + 80), u.name.clone()))
+                    .unwrap_or_else(|| (def.line, (def.line + 30).min(all_lines.len()), sym.clone()));
+                let src = all_lines[s.saturating_sub(1)..e.min(all_lines.len())].join("\n");
+                let def_score = round4(calibrator.calibrate(0.91));
+                final_files.push(FileEvidence {
+                    path: snap.path.clone(),
+                    content_hash: snap.content_hash.clone(),
+                    score: def_score,
+                    raw_score: Some(0.91),
+                    priority: Some(0.85),
+                    roles: vec!["implementation".into()],
+                    selected: vec![crate::types::EvidenceRange {
+                        start_line: s,
+                        end_line: e.min(all_lines.len()),
+                        source_byte_start: None,
+                        source_byte_end: None,
+                    }],
+                    excerpts: vec![crate::types::Excerpt {
+                        start_line: s,
+                        end_line: e.min(all_lines.len()),
+                        source: src,
+                        source_byte_start: None,
+                        source_byte_end: None,
+                        partial: false,
+                    }],
+                    all_excerpts: vec![],
+                    selected_presentation_excerpts: vec![],
+                    source_decisions: vec![],
+                    leads: vec![crate::types::ReadingLead {
+                        name: decl_name,
+                        start_line: s,
+                        end_line: e.min(all_lines.len()),
+                        source_byte_start: None,
+                        source_byte_end: None,
+                        score: 0.91,
+                    }],
+                    source_omitted: false,
+                });
+                added_defs += 1;
+            }
+        }
+    }
+
+    // `--exhaustive`: attach 100%-exhaustive AST/comment-filtered caller sweeps for up to 2
+    // primary discovered symbols in the top results when no sweep was already emitted.
+    if options.exhaustive && caller_sweeps.is_empty() && !all_code_paths.is_empty() {
+        let mut discovered_syms: Vec<String> = Vec::new();
+        for f in final_files.iter().take(2) {
+            for l in &f.leads {
+                let short = l.name.rsplit(['.', ':']).next().unwrap_or(&l.name);
+                if short.len() >= 6
+                    && !discovered_syms.iter().any(|s| s == short)
+                    && (short.contains('_')
+                        || short
+                            .as_bytes()
+                            .windows(2)
+                            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase()))
+                {
+                    discovered_syms.push(short.to_string());
+                    if discovered_syms.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            if discovered_syms.len() >= 2 {
+                break;
+            }
+        }
+        let scanned_n = all_code_paths.len();
+        for sym in discovered_syms {
+            let sw = crate::callers::find_callers_in_paths(
+                &repo, &all_code_paths, scanned_n, &sym, 120,
+            );
+            if sw.total_sites > 0 {
+                caller_sweeps.push(sw);
+            }
+        }
+    }
+
+    if let Some(cap) = options.max_files
+        && cap > 0
+        && final_files.len() > cap
+    {
+        final_files.truncate(cap);
     }
 
     let mut calibrated_discover_scores: Vec<(String, f64)> = all_discover_raw

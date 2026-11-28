@@ -953,6 +953,75 @@ pub fn render_result_text(
     prefix
 }
 
+/// Ultra-compact grep-style output (`path:start-end: symbol — role (p=conf)`), directly
+/// pipeable into editor reads or shell pipelines with minimal token footprint.
+pub fn render_result_grep(result: &RetrievalResult) -> String {
+    let mut lines = Vec::new();
+    for f in &result.files {
+        let role = if f.roles.is_empty() {
+            "match".to_string()
+        } else {
+            f.roles.join(",")
+        };
+        if !f.excerpts.is_empty() {
+            for ex in &f.excerpts {
+                let sym = f
+                    .leads
+                    .iter()
+                    .find(|l| l.start_line <= ex.end_line && l.end_line >= ex.start_line)
+                    .map(|l| inline_label(&l.name))
+                    .unwrap_or_else(|| "block".to_string());
+                lines.push(format!(
+                    "{}:{}-{}: {} — {} (p={:.2})",
+                    f.path, ex.start_line, ex.end_line, sym, role, f.score
+                ));
+            }
+        } else if !f.leads.is_empty() {
+            for l in f.leads.iter().take(4) {
+                lines.push(format!(
+                    "{}:{}-{}: {} — {} (p={:.2})",
+                    f.path,
+                    l.start_line,
+                    l.end_line,
+                    inline_label(&l.name),
+                    role,
+                    f.score
+                ));
+            }
+        } else {
+            lines.push(format!("{}:1: — {} (p={:.2})", f.path, role, f.score));
+        }
+    }
+    for sw in &result.caller_sweeps {
+        for s in &sw.sites {
+            let enc = s
+                .enclosing
+                .as_deref()
+                .map(|e| format!(" [{e}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{}:{}: {}{} ({}) — {}",
+                s.path, s.line, sw.symbol, enc, s.kind, s.snippet
+            ));
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+/// Minimal paths-only output (one ranked path per line).
+pub fn render_result_paths(result: &RetrievalResult) -> String {
+    let mut out = String::new();
+    for f in &result.files {
+        out.push_str(&f.path);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn render_result_json(result: &RetrievalResult) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(result)
 }

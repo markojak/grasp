@@ -14,8 +14,8 @@ use grasp_core::config::{
 use grasp_core::file_types::parse_file_types;
 use grasp_core::fs::{FilesystemPolicy, RepoFilesystem};
 use grasp_core::render::{
-    render_inventory_text, render_result_json, render_result_text, DEFAULT_MAX_OUTPUT_BYTES,
-    DEFAULT_MAX_SOURCE_BYTES,
+    render_inventory_text, render_result_grep, render_result_json, render_result_paths,
+    render_result_text, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_SOURCE_BYTES,
 };
 use grasp_core::retrieve::{retrieve, SearchOptions};
 use grasp_core::trace::{ReplayStore, TraceRecorder};
@@ -30,6 +30,7 @@ use std::sync::Arc;
 enum OutputFormat {
     Text,
     Json,
+    Grep,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -232,6 +233,18 @@ struct Cli {
     #[arg(long = "callers", value_name = "SYMBOL")]
     callers: Vec<String>,
 
+    /// Automatically attach 100%-exhaustive caller sweeps for the primary symbols discovered in top results
+    #[arg(long)]
+    exhaustive: bool,
+
+    /// Print ranked file paths only (one path per line)
+    #[arg(long)]
+    paths: bool,
+
+    /// Cap number of returned files (0 = default)
+    #[arg(long, value_name = "N")]
+    max_files: Option<usize>,
+
     #[command(flatten)]
     policy: PolicyArgs,
 }
@@ -346,6 +359,21 @@ enum Commands {
         #[command(flatten)]
         policy: PolicyArgs,
     },
+    /// Show full definition body, 100% of AST/comment-filtered call sites, colocated tests, and AGENTS.md for a symbol (0 model calls)
+    #[command(visible_alias = "def")]
+    Impact {
+        /// Exact symbol identifier to inspect (e.g. `verifyTurnstile`, `receive_fd`)
+        symbol: String,
+        /// Target repository directory (defaults to current working directory)
+        root: Option<PathBuf>,
+        /// Maximum call sites to print (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_sites: usize,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
     /// Install the embedded grasp agent skill (Devin, Claude Code, Codex)
     Skill {
         /// Target agent(s) to install for (devin, claude, codex; repeatable)
@@ -387,6 +415,16 @@ enum CacheAction {
     Stats,
     /// Print the cache directory path
     Path,
+}
+
+fn write_stdout_clean(text: &str) -> Result<()> {
+    if let Err(err) = std::io::stdout().write_all(text.as_bytes()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -483,10 +521,11 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
                 let inv = repo.inventory(list, |_| {});
-                match format {
-                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&inv)?),
-                    OutputFormat::Text => print!("{}", render_inventory_text(&inv, 20)),
-                }
+                let out = match format {
+                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&inv)?),
+                    OutputFormat::Text | OutputFormat::Grep => render_inventory_text(&inv, 20),
+                };
+                write_stdout_clean(&out)?;
                 Ok(exit_code_for_status(inv.status, !inv.issues.is_empty()))
             }
             Commands::Cache { action } => match action {
@@ -541,12 +580,34 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
                 let sweep = grasp_core::callers::find_callers(&repo, &symbol, max_sites);
-                match format {
-                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sweep)?),
-                    OutputFormat::Text => {
-                        print!("{}", grasp_core::callers::render_caller_sweep_text(&sweep))
+                let out = match format {
+                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&sweep)?),
+                    OutputFormat::Text | OutputFormat::Grep => {
+                        grasp_core::callers::render_caller_sweep_text(&sweep)
                     }
-                }
+                };
+                write_stdout_clean(&out)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Impact {
+                symbol,
+                root,
+                max_sites,
+                format,
+                policy,
+            } => {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
+                let fs_policy = policy.into_policy()?;
+                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
+                    .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
+                let impact = grasp_core::callers::find_symbol_impact(&repo, &symbol, max_sites);
+                let out = match format {
+                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&impact)?),
+                    OutputFormat::Text | OutputFormat::Grep => {
+                        grasp_core::callers::render_symbol_impact_text(&impact)
+                    }
+                };
+                write_stdout_clean(&out)?;
                 Ok(ExitCode::SUCCESS)
             }
             Commands::Skill {
@@ -742,6 +803,8 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             query,
             policy,
             callers: cli.callers,
+            exhaustive: cli.exhaustive,
+            max_files: cli.max_files,
         },
         evaluator,
         search_cancelled,
@@ -836,14 +899,19 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
         let _ = std::io::stderr().flush();
     }
 
-    let output_text = match cli.format {
-        OutputFormat::Json => format!("{}\n", render_result_json(&result)?),
-        OutputFormat::Text => render_result_text(
-            &result,
-            cli.max_source_bytes,
-            cli.max_output_bytes,
-            cli.no_locations,
-        ),
+    let output_text = if cli.paths {
+        render_result_paths(&result)
+    } else {
+        match cli.format {
+            OutputFormat::Json => format!("{}\n", render_result_json(&result)?),
+            OutputFormat::Grep => render_result_grep(&result),
+            OutputFormat::Text => render_result_text(
+                &result,
+                cli.max_source_bytes,
+                cli.max_output_bytes,
+                cli.no_locations,
+            ),
+        }
     };
     if let Err(err) = std::io::stdout().write_all(output_text.as_bytes()) {
         if err.kind() == std::io::ErrorKind::BrokenPipe {
