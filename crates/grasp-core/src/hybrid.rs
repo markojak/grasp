@@ -122,7 +122,23 @@ pub fn build_hybrid_plan(
     max_conceptual_dirs: usize,
 ) -> HybridPlan {
     let inv = repo.inventory(true, |_| {});
-    let paths = inv.paths.unwrap_or_default();
+    let raw_paths = inv.paths.unwrap_or_default();
+    let paths: Vec<String> = raw_paths
+        .into_iter()
+        .filter(|p| {
+            let fname = Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Keep `.gitward.json` / `.env.example` / `.dev.vars.example` for `grasp grep` & `impact`,
+            // not as noisy semantic BM25 behavioral seeds.
+            !matches!(
+                fname.as_str(),
+                ".gitward.json" | ".env.example" | ".env.sample" | ".env.template" | ".dev.vars.example"
+            )
+        })
+        .collect();
     let total_files = paths.len();
     let all_eligible_paths: HashSet<String> = paths.iter().cloned().collect();
     let terms = extract_weighted_terms(query);

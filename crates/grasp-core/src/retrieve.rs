@@ -2368,6 +2368,17 @@ where
         }
     }
 
+    // Rank-1 confidence guard: if file #2 is a non-test implementation file with clearly higher
+    // calibrated relevance score (>= +0.04) than file #1, promote it to Rank 1.
+    if final_files.len() >= 2
+        && final_files[1].score >= final_files[0].score + 0.04
+        && !final_files[1].path.contains(".test.")
+        && !final_files[1].path.contains(".spec.")
+        && classify_file(&final_files[1].path, None) == FileType::Code
+    {
+        final_files.swap(0, 1);
+    }
+
     // Zero-cost cross-file definition closure: if the top returned excerpts call a query-relevant
     // function/helper whose defining file isn't in `final_files` yet (e.g. `featFlag(...)` or
     // `verifyTurnstile(...)`), locate its definition via fast parallel scan and attach its

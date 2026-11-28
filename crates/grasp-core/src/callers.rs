@@ -854,7 +854,12 @@ fn find_symbol_impact_with_inventory(
             let lines_v: Vec<&str> = txt.split('\n').collect();
             let lo = def.line.saturating_sub(1);
             let hi = (def.line + 40).min(lines_v.len());
-            for l in &lines_v[lo..hi] {
+            for (offset, l) in lines_v[lo..hi].iter().enumerate() {
+                // Stop at closing `}` of this C function so we NEVER bleed into adjacent functions
+                // (e.g. `security_file_post_open` / `security_file_truncate`)!
+                if offset > 0 && l.starts_with('}') {
+                    break;
+                }
                 for pat in ["call_int_hook(", "call_void_hook("] {
                     if let Some(pos) = l.find(pat) {
                         let rest = &l[pos + pat.len()..];

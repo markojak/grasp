@@ -198,7 +198,7 @@ struct Cli {
     scoring_mode: Option<ScoringModeArg>,
 
     /// Disable disk cache reads and writes
-    #[arg(long)]
+    #[arg(long, global = true)]
     no_cache: bool,
 
     /// Override maximum concurrent provider requests
@@ -373,7 +373,7 @@ enum Commands {
         /// Maximum call sites to print per symbol (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_sites: usize,
-        /// Call-graph depth (1 = direct sites, 2 = also expand enclosing wrapper callers)
+        /// Call-graph depth (1 = direct sites, 2 = enclosing wrappers, 3 = wrappers of wrappers)
         #[arg(long, default_value_t = 1)]
         depth: usize,
         /// Maximum lines to show per definition body (0 = unlimited; default 200)
