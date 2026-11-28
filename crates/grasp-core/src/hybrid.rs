@@ -851,7 +851,7 @@ pub fn find_reverse_importers(
 /// (camelCase / snake_case / SCREAMING_CASE tokens >= 8 chars matching a query term/stem)
 /// discovered inside the top Stage-1 admitted files, then sweeps unscored code files across
 /// the repository (prioritizing uncovered packages) to surface sibling implementations of the
-/// same protocol/hook/pattern (e.g. `toModelOutput`, `budgetConversation`, `__LGATE__`,
+/// same protocol/hook/pattern (e.g. `toModelOutput`, `budgetConversation`,
 /// `contains_likely_secret`) that the user's natural-language query did not name verbatim.
 pub fn find_discovered_symbol_peers(
     repo: &RepoFilesystem,
@@ -880,7 +880,7 @@ pub fn find_discovered_symbol_peers(
 
     // 1. Harvest candidate domain identifiers from the top admitted files that share at least
     //    one meaningful word/stem with the query; boost identifiers that appear across >= 2
-    //    admitted files (strong cross-module protocol/hook signal like `toModelOutput`).
+    //    admitted files (strong cross-module protocol/hook signal).
     let mut ident_scores: HashMap<String, f64> = HashMap::new();
     let mut ident_file_cnt: HashMap<String, usize> = HashMap::new();
     for (path, hash) in admitted_files.iter().take(10) {
