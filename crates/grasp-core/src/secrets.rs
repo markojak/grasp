@@ -239,7 +239,41 @@ fn looks_like_secret_value(value: &str) -> bool {
     if pats.reference.is_match(value) || pats.uuid.is_match(value) {
         return false;
     }
-    if has_known_prefix_token(value) || pats.long_token_run.is_match(value) {
+    if has_known_prefix_token(value) {
+        return true;
+    }
+    // Standard RFC protocol URNs (e.g. `urn:ietf:params:oauth:token-type:access_token`),
+    // public URLs without embedded credentials (`user:pass@`), and prose strings with spaces
+    // are source constants, not hardcoded credentials.
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("urn:") {
+        return false;
+    }
+    if (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !value.contains('@')
+        && !lower.contains("key=")
+        && !lower.contains("token=")
+        && !lower.contains("secret=")
+    {
+        return false;
+    }
+    // Multi-word English error/log sentences containing spaces are not opaque tokens.
+    if value.split_whitespace().count() >= 3 {
+        return false;
+    }
+    // Pure lowercase words joined only by `:`, `-`, `_`, `/`, `.` with zero digits (e.g.
+    // protocol identifiers, MIME types, scope strings) are structured identifiers, not secrets.
+    let has_digit = value.bytes().any(|b| b.is_ascii_digit());
+    let has_upper = value.bytes().any(|b| b.is_ascii_uppercase());
+    if !has_digit
+        && !has_upper
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || matches!(b, b':' | b'-' | b'_' | b'/' | b'.')
+        })
+    {
+        return false;
+    }
+    if pats.long_token_run.is_match(value) {
         return true;
     }
     shannon_entropy(value) >= MIN_SECRET_ENTROPY
@@ -402,5 +436,15 @@ export const ENV_NAME = "CLOUDFLARE_API_TOKEN";
         assert!(contains_likely_secret(&pw_hash));
         let comment_tok = format!("# leaked token {}{}\n", "ghp_", "1234567890abcdef1234567890abcdef1234");
         assert!(contains_likely_secret(&comment_tok));
+        // Standard RFC protocol URNs, non-credential public URLs, and English error strings must NOT false-trigger.
+        assert!(!contains_likely_secret(
+            "const TOKEN_TYPE_ACCESS_TOKEN = \"urn:ietf:params:oauth:token-type:access_token\";"
+        ));
+        assert!(!contains_likely_secret(
+            "const access_token = \"Missing required bearer token in authorization header\";"
+        ));
+        assert!(!contains_likely_secret(
+            "const auth_token = \"https://idp.example.gov/api/openid_connect/token\";"
+        ));
     }
 }

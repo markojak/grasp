@@ -91,3 +91,31 @@ Chronological technical log of every hill-climb round (`HC0`, `HC1`, …): exact
   - Returned files ECE dropped `0.5380 → 0.0955` (`-82%`).
 - **Latency:** p50 wall time dropped `21.2 s → 19.8 s` (`-1.4 s`), requests `25.2 → 24.6`.
 - **Regression caught for HC3:** Must-Find Recall dipped `0.898 → 0.847` because HC1's `lit_mult = 2.8x` over-boosted single-acronym matches in Pass 1 on 3 multi-clause dev queries — next round (`HC3`) replaces ad-hoc `lit_mult` with balanced multi-facet RRF seeding + CSS/Tailwind support targeting Must-Find Recall `>= 0.950` while keeping MRR `>= 0.980` and holdout ECE `< 0.030`.
+
+---
+
+## HC3 — Multi-Facet RRF Seeding, 1-Hop Barrel Unwrapping, CSS Block Parsing, and Secret-Scanner URN False-Positive Fix
+
+### Code Changes
+- **Multi-facet clause-balanced RRF seeding (`crates/grasp-core/src/hybrid.rs`):**
+  - Splits multi-clause queries (`and`, `or`, `,`, `;`, `vs`, `including`, `plus`) into per-clause term groups and lifts each clause's top-10 matches via Reciprocal Rank Fusion so no single clause monopolizes Pass-1 BM25 seeds.
+  - Restricted Pass-1 literal-identifier boost (`1.85×` def / `1.22×` mention) strictly to true compound code identifiers (`snake_case` or `camelCase >= 7` chars), preventing short acronyms from skewing Pass-1 ranking.
+- **1-hop barrel re-export unwrapping + same-directory import priority + round-robin per-package sibling allocation (`crates/grasp-core/src/hybrid.rs`, `retrieve.rs`):**
+  - `find_ranked_outgoing_imports` now unwraps small barrel files (`index.ts`, `mod.rs`, `lib.rs`) to resolve the real implementation modules behind workspace barrel imports, prioritizes same-directory imports (`+1` edge weight), and follows `.css`/`.scss` & `@import` edges.
+  - `find_package_siblings` switched to `read_scan_text`, tracks per-package candidate density, and allocates sibling slots round-robin across top-3 confirmed packages so giant app packages never starve compact domain libraries.
+- **Lightweight CSS/SCSS block parser (`crates/grasp-core/src/syntax/mod.rs`):**
+  - Extracts top-level selector blocks and `@media`/`@layer`/`@keyframes`/`@theme` at-rules so stylesheets get accurate Stage-1 declarations, Pass-2 symbol boosts, and Stage-3 block spans.
+- **Critical `secrets.rs` false-positive fix (`crates/grasp-core/src/secrets.rs`):**
+  - Stopped flagging standard RFC protocol URNs (`urn:ietf:params:oauth:token-type:access_token`, `urn:acr...`), public non-credential URLs, multi-word English error strings, and pure lowercase protocol identifiers as leaked credentials (which had silently excluded real OAuth/OIDC implementation files!). Added unit regression tests.
+- **Stage-2 veto protection & calibration refresh (`retrieve.rs`, `calibrate.rs`):**
+  - Prevented Stage-2's 650-byte snippet from vetoing strong Stage-1 (`>= 0.85`) hits or primary-package admitted files; preserved primary-package candidates ahead of `MAX_PRE_RANK_CANDIDATES` truncation (`MAX_FILES_PRIMARY_PKG = 10`, `MAX_FILES_SECONDARY_PKG = 4`, `MAX_RETURNED_FILES = 20`).
+  - Updated `BetaCalibrator::systemone_default()` to dev-only fitted `(0.6883, 1.3771, -3.5611)`.
+  - Discarded an experimental Stage-2R 5-way Choice tiebreaker after autoresearch testing (`hc3f`/`hc3g`/`hc3h`) showed it dropped MRR from `1.000 → 0.972`.
+
+### Quantitative Verification (`hc3j-live-all18`, live 18-query Tier 1)
+- **Must-Find Recall:** **`0.9583`** (`16/18` queries at `100.0%`!, `+4.63 pp` above R8 `0.9120`, `+6.02 pp` above HC0 `0.8981` — **clears `>= 0.950` bar!**).
+- **Rank-1 Hit Rate (MRR):** **`1.0000`** (`18/18` must-find at Rank #1! — **clears `>= 0.980` bar!**).
+- **File Recall (must+useful):** **`0.7361`** (`+10.78 pp` above R8 `0.6283`!).
+- **Span Recall:** **`0.9333` (`>=50%`) / `0.9472` (any)** (`+4.16 pp` above R8!).
+- **Calibration Error (ECE, 10-bin):** **`0.0144`** across all 18 queries (`n = 1,418`, `0.0119` dev, Brier `0.0446` all / `0.0361` holdout — **clears `< 0.030` bar!**).
+- **Tests & CI gates:** `cargo test --workspace` (39/39), `--no-default-features` (36/36), `cargo clippy -- -D warnings` (0 warnings), hygiene grep clean.

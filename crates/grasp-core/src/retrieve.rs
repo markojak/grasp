@@ -43,18 +43,18 @@ const DIR_CONTENT_BUDGET_BYTES: usize = 1_800;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
 // Hybrid discovery & deep-selection bounds calibrated on the Pareto frontier of recall & latency.
-const HYBRID_FILE_SEEDS: usize = 36;
+const HYBRID_FILE_SEEDS: usize = 44;
 const HYBRID_CONCEPTUAL_DIRS: usize = 10;
 const HYBRID_REV_CALLER_CAP: usize = 6;
-const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
-const HYBRID_PKG_SIBLING_CAP: usize = 6;
+const HYBRID_OUTGOING_IMPORT_CAP: usize = 12;
+const HYBRID_PKG_SIBLING_CAP: usize = 12;
 const MAX_ASSESS_FILES: usize = 12;
 const MAX_DEEP_SELECT_FILES: usize = 8;
 const MAX_FOLLOWUP_FILES: usize = 1;
-const MAX_PRE_RANK_CANDIDATES: usize = 20;
-const MAX_RETURNED_FILES: usize = 15;
+const MAX_PRE_RANK_CANDIDATES: usize = 24;
+const MAX_RETURNED_FILES: usize = 20;
 const ASSESS_BATCH_SIZE: usize = 12;
-const MAX_FILES_PRIMARY_PKG: usize = 7;
+const MAX_FILES_PRIMARY_PKG: usize = 10;
 const MAX_FILES_SECONDARY_PKG: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -566,23 +566,8 @@ where
                     .map(|c| c.path.clone())
                     .collect();
 
-                // Reverse callers (surfaces orchestrators like `worker.ts`, `deploy.ts`).
-                let rev_callers = find_reverse_importers(
-                    &repo,
-                    &top_target_set,
-                    &scored_file_paths,
-                    &plan.all_eligible_paths,
-                    &options.query,
-                    HYBRID_REV_CALLER_CAP,
-                );
-                for caller in rev_callers {
-                    if scored_file_paths.insert(caller.clone()) {
-                        extra_paths.push(caller);
-                    }
-                }
-
-                // Ranked outgoing relative & workspace imports (same-package + query-relevant
-                // siblings beat generic cross-package utility imports).
+                // Prioritize direct ranked outgoing imports (with 1-hop barrel unwrapping) AND
+                // round-robin co-located siblings in the top confirmed packages first.
                 let top_source_pairs: Vec<(String, String)> = top_admitted
                     .iter()
                     .take(8)
@@ -602,23 +587,6 @@ where
                     }
                 }
 
-                // Pseudo-relevance discovered-symbol peers (finds cross-package files
-                // implementing the same rare hook/protocol discovered inside top admitted files).
-                let sym_peers = find_discovered_symbol_peers(
-                    &repo,
-                    &top_source_pairs,
-                    &scored_file_paths,
-                    &plan.all_eligible_paths,
-                    &options.query,
-                    6,
-                );
-                for peer in sym_peers {
-                    if scored_file_paths.insert(peer.clone()) {
-                        extra_paths.push(peer);
-                    }
-                }
-
-                // Co-located sibling modules inside the #1-#2 model-confirmed packages.
                 let confirmed_paths: Vec<String> = top_admitted
                     .iter()
                     .take(8)
@@ -639,6 +607,36 @@ where
                     }
                 }
 
+                let rev_callers = find_reverse_importers(
+                    &repo,
+                    &top_target_set,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    HYBRID_REV_CALLER_CAP,
+                );
+                for caller in rev_callers {
+                    if scored_file_paths.insert(caller.clone()) {
+                        extra_paths.push(caller);
+                    }
+                }
+
+                // Pseudo-relevance discovered-symbol peers (finds cross-package files
+                // implementing the same rare hook/protocol discovered inside top admitted files).
+                let sym_peers = find_discovered_symbol_peers(
+                    &repo,
+                    &top_source_pairs,
+                    &scored_file_paths,
+                    &plan.all_eligible_paths,
+                    &options.query,
+                    6,
+                );
+                for peer in sym_peers {
+                    if scored_file_paths.insert(peer.clone()) {
+                        extra_paths.push(peer);
+                    }
+                }
+
                 // Also pull up to 4 top-level files from any strongly-scored conceptual directory.
                 for dir in extra_dirs.into_iter().take(2) {
                     let listing = repo.list_dir(&dir);
@@ -654,8 +652,8 @@ where
                     }
                 }
 
-                // Score newly discovered import/symbol-peer/sibling neighbor files (cap 18).
-                extra_paths.truncate(18);
+                // Score newly discovered sibling/import/caller/peer neighbor files (cap 36).
+                extra_paths.truncate(36);
                 if !extra_paths.is_empty() && !stop && !cancelled.load(Ordering::Relaxed) {
                     let neighbor_snaps: Vec<Snapshot> = extra_paths
                         .into_par_iter()
@@ -1287,8 +1285,28 @@ where
             })
             .then_with(|| a.path.cmp(&b.path))
     });
+    // Preserve primary-package admitted files ahead of truncation so secondary packages
+    // never push a lower-scoring primary-package sibling out of `MAX_PRE_RANK_CANDIDATES`.
     if strategy == RetrievalStrategy::Hybrid && ordered.len() > MAX_PRE_RANK_CANDIDATES {
-        ordered.truncate(MAX_PRE_RANK_CANDIDATES);
+        let primary_pkg_pre = ordered
+            .first()
+            .map(|c| package_prefix(&c.path))
+            .unwrap_or_default();
+        let mut kept: Vec<Candidate> = Vec::with_capacity(MAX_PRE_RANK_CANDIDATES + 4);
+        let mut rest: Vec<Candidate> = Vec::new();
+        for (i, c) in ordered.into_iter().enumerate() {
+            if i < MAX_PRE_RANK_CANDIDATES
+                || (!primary_pkg_pre.is_empty()
+                    && package_prefix(&c.path) == primary_pkg_pre
+                    && c.score >= thresholds.admit + 0.04)
+            {
+                kept.push(c);
+            } else {
+                rest.push(c);
+            }
+        }
+        ordered = kept;
+        let _ = rest;
     }
 
     let mut files: HashMap<String, FileEvidence> = HashMap::new();
@@ -1578,7 +1596,8 @@ where
             .iter()
             .take(MAX_DEEP_SELECT_FILES)
             .filter(|c| {
-                let stage2_ok = promoted_orchestrators.contains(&c.path)
+                let stage2_ok = c.score >= 0.85
+                    || promoted_orchestrators.contains(&c.path)
                     || files
                         .get(&c.path)
                         .and_then(|fe| fe.priority)
@@ -2010,8 +2029,8 @@ where
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    // Adaptive cross-package diversity pass on final top-K selection (up to 5 files from the
-    // #1 primary domain package, up to 3 from any secondary package).
+    // Adaptive cross-package diversity pass on final top-K selection (up to 10 files from the
+    // #1 primary domain package, up to 4 from any secondary package).
     let final_pkgs: HashSet<String> = final_files
         .iter()
         .map(|f| package_prefix(&f.path))
@@ -2075,11 +2094,20 @@ where
     // strong evidence already exists, never pruning files whose filename stem directly matches
     // a query term, and cap total returned files to keep parent-agent context focused.
     let tail_keep_threshold = (thresholds.source_display + 0.02).min(0.95);
+    let primary_pkg_final = final_files
+        .first()
+        .map(|f| package_prefix(&f.path))
+        .unwrap_or_default();
     let strong_excerpt_files = final_files.iter().filter(|f| !f.excerpts.is_empty()).count();
     if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 3 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
+            let in_primary_pkg = !primary_pkg_final.is_empty()
+                && package_prefix(&f.path) == primary_pkg_final
+                && f.score >= thresholds.admit + 0.05;
             if f.priority.is_some_and(|p| p < 0.30)
+                && f.score < 0.85
+                && !in_primary_pkg
                 && f.excerpts.is_empty()
                 && !stem_matches_query(&f.path)
                 && !promoted_orchestrators.contains(&f.path)
@@ -2089,6 +2117,7 @@ where
             if idx < 4
                 || !f.excerpts.is_empty()
                 || f.score >= tail_keep_threshold
+                || in_primary_pkg
                 || stem_matches_query(&f.path)
             {
                 kept.push(f);

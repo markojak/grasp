@@ -144,6 +144,148 @@ pub fn resolve_language(path: &str, source: &str) -> LanguageKind {
     LanguageKind::Text
 }
 
+/// Lightweight structural block parser for `.css`/`.scss` stylesheets: extracts top-level
+/// selector blocks, `@media`/`@layer`/`@keyframes`/`@theme` at-rules, and CSS custom property
+/// blocks so stylesheets get accurate Stage-1 declarations, Pass-2 symbol boosts, and clean
+/// Stage-3 excerpts.
+fn parse_css_blocks(source: &str) -> Vec<RawUnit> {
+    let mut units = Vec::new();
+    let mut depth: i32 = 0;
+    let mut block_start: Option<usize> = None;
+    let mut header_buf = String::new();
+    let mut in_comment = false;
+
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        let lno = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Track /* ... */ block comments line-by-line
+        let mut clean = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_comment {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                in_comment = true;
+                i += 2;
+            } else {
+                clean.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if depth == 0 && block_start.is_none() {
+            if let Some(brace) = trimmed.find('{') {
+                let hdr = format!("{} {}", header_buf, &trimmed[..brace]).trim().to_string();
+                header_buf.clear();
+                block_start = Some(lno);
+                let opens = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+                let closes = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+                depth += opens - closes;
+                if depth <= 0 {
+                    depth = 0;
+                    if !hdr.is_empty() {
+                        units.push(RawUnit {
+                            name: compact_css_name(&hdr),
+                            range: LineRange::new(lno, lno),
+                            owner_headers: Vec::new(),
+                            class_context: false,
+                        });
+                    }
+                    block_start = None;
+                } else {
+                    header_buf = hdr;
+                }
+            } else if !trimmed.starts_with("@import") && !trimmed.starts_with("@charset") {
+                if !header_buf.is_empty() {
+                    header_buf.push(' ');
+                }
+                header_buf.push_str(trimmed);
+                if header_buf.len() > 160 {
+                    header_buf.clear();
+                }
+            }
+        } else {
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+            depth += opens - closes;
+            if depth <= 0 {
+                depth = 0;
+                if let Some(start) = block_start.take() {
+                    let hdr = std::mem::take(&mut header_buf);
+                    if !hdr.is_empty() {
+                        units.push(RawUnit {
+                            name: compact_css_name(&hdr),
+                            range: LineRange::new(start, lno),
+                            owner_headers: Vec::new(),
+                            class_context: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    units
+}
+
+fn compact_css_name(hdr: &str) -> String {
+    let collapsed: String = hdr.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= 72 {
+        collapsed
+    } else {
+        let mut cut = 72;
+        while cut > 0 && !collapsed.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        collapsed[..cut].trim().to_string()
+    }
+}
+
+fn materialize_raw_units(
+    source: &str,
+    index: &LineIndex,
+    raw_units: Vec<RawUnit>,
+    max_unit_bytes: usize,
+) -> Vec<SourceUnit> {
+    let mut units = Vec::new();
+    let mut next_id = 1usize;
+    for raw in raw_units {
+        let (sb, eb) = index.byte_span(raw.range);
+        if eb.saturating_sub(sb) <= max_unit_bytes {
+            units.push(SourceUnit {
+                id: format!("u{next_id}"),
+                name: raw.name,
+                range: raw.range,
+                source_byte_start: sb,
+                source_byte_end: eb,
+                partial: false,
+                owner_headers: raw.owner_headers,
+                class_context: raw.class_context,
+            });
+            next_id += 1;
+        } else {
+            let chunks = split_text_units(source, index, raw.range, &raw.name, max_unit_bytes, true);
+            for mut ch in chunks {
+                ch.id = format!("u{next_id}");
+                next_id += 1;
+                units.push(ch);
+            }
+        }
+    }
+    units
+}
+
 pub fn split_text_units(
     source: &str,
     index: &LineIndex,
@@ -217,6 +359,18 @@ pub fn inspect_source(path: &str, source: &str, max_unit_bytes: usize) -> Inspec
 
     if source.len() > MAX_PARSE_BYTES {
         return text_fallback("size", Vec::new());
+    }
+    if path.ends_with(".css") || path.ends_with(".scss") {
+        let css_units = parse_css_blocks(source);
+        if !css_units.is_empty() {
+            let units = materialize_raw_units(source, &index, css_units, max_unit_bytes);
+            return Inspection {
+                units,
+                comments: Vec::new(),
+                language: LanguageKind::Text,
+                fallback_reason: None,
+            };
+        }
     }
     if lang == LanguageKind::Text {
         return text_fallback("unsupported", Vec::new());

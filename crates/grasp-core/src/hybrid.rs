@@ -169,7 +169,13 @@ pub fn build_hybrid_plan(
         || q_low_p1.contains("fixture")
         || q_low_p1.contains("json")
         || q_low_p1.contains("log");
-    let literal_ids = crate::callers::extract_literal_identifiers(query);
+    // Restrict Pass-1 literal-identifier boost strictly to true multi-word/compound code
+    // identifiers (snake_case or camelCase >= 7 chars) so short acronyms (HEIC, DPoP, UUID)
+    // don't drown out multi-clause lexical peers.
+    let literal_ids: Vec<String> = crate::callers::extract_literal_identifiers(query)
+        .into_iter()
+        .filter(|tok| tok.contains('_') || (tok.len() >= 7 && tok.bytes().any(|b| b.is_ascii_lowercase())))
+        .collect();
 
     let docs: Vec<DocStats> = if terms.is_empty() && literal_ids.is_empty() {
         Vec::new()
@@ -272,44 +278,120 @@ pub fn build_hybrid_plan(
         .map(|&d| ((n_docs - d as f64 + 0.5) / (d as f64 + 0.5) + 1.0).ln().max(0.1))
         .collect();
 
+    // Multi-facet clause decomposition: split compound queries on natural clause boundaries
+    // (`and`, `or`, `,`, `;`, `vs`, `including`, `plus`) so every clause gets guaranteed RRF
+    // representation in Pass 1 instead of letting one high-frequency clause monopolize BM25.
+    let clause_term_indices: Vec<Vec<usize>> = {
+        let mut clauses: Vec<Vec<usize>> = Vec::new();
+        let norm_q = query
+            .replace(" and ", " | ")
+            .replace(" or ", " | ")
+            .replace(" vs ", " | ")
+            .replace(" versus ", " | ")
+            .replace(" including ", " | ")
+            .replace(" plus ", " | ")
+            .replace([',', ';'], " | ");
+        for part in norm_q.split('|') {
+            let p_terms = extract_weighted_terms(part);
+            let idxs: Vec<usize> = p_terms
+                .iter()
+                .filter_map(|pt| terms.iter().position(|t| t.term == pt.term))
+                .collect();
+            if idxs.len() >= 2 {
+                clauses.push(idxs);
+            }
+        }
+        if clauses.len() >= 2 {
+            clauses
+        } else {
+            Vec::new()
+        }
+    };
+
     // BM25 + path coverage score with gentler length normalization (`b = 0.35`) so real
     // 300-800 line orchestrator files (e.g. `worker.ts`, `deploy.ts`) aren't buried by tiny stubs.
     let k1 = 1.5;
     let b = 0.35;
+    let mut clause_doc_scores: Vec<Vec<(f64, usize)>> =
+        (0..clause_term_indices.len()).map(|_| Vec::new()).collect();
     let mut scored: Vec<(f64, String)> = docs
         .into_iter()
-        .map(|doc| {
+        .enumerate()
+        .map(|(doc_idx, doc)| {
             let dl = (doc.doc_len as f64).min(avg_dl * 4.0);
             let mut bm25 = 0.0;
             let mut distinct_terms = 0usize;
+            let mut term_contribs = vec![0.0f64; terms.len()];
             for i in 0..terms.len() {
                 let tf = doc.body_tfs[i] as f64;
                 let ph = doc.path_hits[i] as f64;
                 if tf > 0.0 || ph > 0.0 {
                     distinct_terms += 1;
                 }
+                let mut contrib = 0.0;
                 if tf > 0.0 {
                     let norm_tf = (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl));
-                    bm25 += terms[i].weight * idf[i] * norm_tf;
+                    contrib += terms[i].weight * idf[i] * norm_tf;
                 }
                 if ph > 0.0 {
-                    bm25 += terms[i].weight * idf[i] * 2.2;
+                    contrib += terms[i].weight * idf[i] * 2.2;
+                }
+                term_contribs[i] = contrib;
+                bm25 += contrib;
+            }
+            let role_factor = path_prior_factor(&doc.path, query);
+            for (ci, c_idxs) in clause_term_indices.iter().enumerate() {
+                let mut c_score = 0.0;
+                let mut c_hits = 0usize;
+                for &ti in c_idxs {
+                    if term_contribs[ti] > 0.0 {
+                        c_score += term_contribs[ti];
+                        c_hits += 1;
+                    }
+                }
+                if c_hits > 0 {
+                    let c_cov = 1.0 + 0.35 * (c_hits.saturating_sub(1) as f64);
+                    clause_doc_scores[ci].push((c_score * c_cov * role_factor, doc_idx));
                 }
             }
-            // Reward files covering multiple distinct query concepts and guarantee exact
-            // literal-identifier definitions rank right at the top of Stage-1 seeds.
+            // Reward files covering multiple distinct query concepts and boost true literal
+            // code-identifier definitions cleanly without drowning out multi-clause peers.
             let coverage_bonus = 1.0 + 0.22 * (distinct_terms.saturating_sub(1) as f64);
             let lit_mult = if doc.defines_literal {
-                2.8
+                1.85
             } else if doc.literal_hits > 0 {
-                1.0 + 0.55 * (doc.literal_hits as f64)
+                1.0 + 0.22 * (doc.literal_hits as f64).min(2.0)
             } else {
                 1.0
             };
-            let role_factor = path_prior_factor(&doc.path, query);
-            ((bm25.max(1.0) * coverage_bonus * lit_mult) * role_factor, doc.path)
+            ((bm25.max(0.5) * coverage_bonus * lit_mult) * role_factor, doc.path)
         })
         .collect();
+
+    // Multi-facet RRF boost: if the query has >= 2 distinct clauses, lift the top-10 files of
+    // EVERY clause via Reciprocal Rank Fusion so files dedicated to clause B never fall past
+    // the top-120 Pass-2 cutoff when clause A has more matches.
+    if !clause_doc_scores.is_empty() && scored.len() > 16 {
+        let mut top_global = scored
+            .iter()
+            .map(|(s, _)| *s)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        if top_global <= 0.0 {
+            top_global = 1.0;
+        }
+        for c_list in &mut clause_doc_scores {
+            c_list.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (rank, &(_, doc_idx)) in c_list.iter().take(10).enumerate() {
+                let rrf_lift = top_global * (0.45 / (4.0 + rank as f64));
+                scored[doc_idx].0 += rrf_lift;
+            }
+        }
+    }
 
     // Fallback for zero-term / purely conceptual / cross-script queries where lexical Pass 1
     // produced no hits: seed representative primary code files across distinct packages so the
@@ -590,7 +672,7 @@ pub fn resolve_local_imports(
     static PY_IMPORT_RE: OnceLock<Regex> = OnceLock::new();
 
     let js_re = JS_IMPORT_RE.get_or_init(|| {
-        Regex::new(r#"(?:from|import|require\s*\()\s*["']([^"']+)["']"#).unwrap()
+        Regex::new(r#"(?:from|@?import|require\s*\()\s*["']([^"']+)["']"#).unwrap()
     });
     let rust_re = RUST_MOD_RE.get_or_init(|| {
         Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").unwrap()
@@ -624,7 +706,7 @@ pub fn resolve_local_imports(
         }
     };
 
-    let ts_exts = &[".ts", ".tsx", ".astro", ".js", ".jsx", ".mjs", ".mts"];
+    let ts_exts = &[".ts", ".tsx", ".astro", ".js", ".jsx", ".mjs", ".mts", ".css", ".scss"];
 
     // 1. JS / TS / Astro relative & monorepo `@scope/pkg/...` imports
     for caps in js_re.captures_iter(source) {
@@ -755,14 +837,27 @@ pub fn find_ranked_outgoing_imports(
             continue;
         };
         let src_pkg = package_prefix(src_path);
+        let src_dir = Path::new(src_path).parent().unwrap_or(Path::new(""));
         for imp in resolve_local_imports(src_path, &snap.source, eligible_paths) {
-            if already_scored.contains(&imp) {
-                continue;
+            // Unwrap 1-hop barrel re-exports (`index.ts`, `mod.rs`, `lib.rs`) so imports through
+            // workspace barrels resolve to the actual implementation files behind them.
+            let unwrapped: Vec<String> = if let Some(btxt) = repo.read_scan_text(&imp, 12_000)
+                && is_small_barrel(&imp, btxt.len())
+            {
+                resolve_local_imports(&imp, &btxt, eligible_paths)
+            } else {
+                vec![imp]
+            };
+            for target in unwrapped {
+                if already_scored.contains(&target) {
+                    continue;
+                }
+                let same_pkg = package_prefix(&target) == src_pkg;
+                let same_dir = Path::new(&target).parent().unwrap_or(Path::new("")) == src_dir;
+                let entry = raw_imports.entry(target).or_insert((0, false));
+                entry.0 += 1 + usize::from(same_dir);
+                entry.1 |= same_pkg;
             }
-            let same_pkg = package_prefix(&imp) == src_pkg;
-            let entry = raw_imports.entry(imp).or_insert((0, false));
-            entry.0 += 1;
-            entry.1 |= same_pkg;
         }
     }
 
@@ -1122,35 +1217,43 @@ pub fn find_package_siblings(
         .collect();
     ranked_pkgs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let top_pkgs: HashSet<String> = ranked_pkgs
-        .into_iter()
-        .take(2)
-        .map(|(_, pkg)| pkg)
+        .iter()
+        .take(3)
+        .map(|(_, pkg)| pkg.clone())
         .collect();
     if top_pkgs.is_empty() {
         return Vec::new();
     }
 
     let terms = extract_weighted_terms(query);
+    let asks_tests = query_mentions_tests(query);
     let candidates: Vec<&String> = eligible_paths
         .iter()
         .filter(|p| {
+            let low = p.to_ascii_lowercase();
+            let is_test = low.contains(".test.")
+                || low.contains(".spec.")
+                || low.contains("/__tests__/");
             !already_scored.contains(*p)
                 && is_code_like(p)
+                && (asks_tests || !is_test)
                 && top_pkgs.contains(&package_prefix(p))
         })
         .collect();
+    let mut pkg_cand_counts: HashMap<String, usize> = HashMap::new();
+    for p in &candidates {
+        *pkg_cand_counts.entry(package_prefix(p)).or_insert(0) += 1;
+    }
 
     let mut scored: Vec<(f64, String)> = candidates
         .par_iter()
         .filter_map(|p| {
-            let SnapshotOutcome::Ok(snap) = repo.read_snapshot(p, true) else {
-                return None;
-            };
-            if snap.source.len() > 512_000 || is_small_barrel(p, snap.source.len()) {
+            let source = repo.read_scan_text(p, 512_000)?;
+            if is_small_barrel(p, source.len()) {
                 return None;
             }
             let path_lower = p.to_ascii_lowercase();
-            let body_lower = snap.source.to_ascii_lowercase();
+            let body_lower = source.to_ascii_lowercase();
             let mut score = 0.0f64;
             let mut distinct = 0usize;
             for qt in &terms {
@@ -1166,11 +1269,16 @@ pub fn find_package_siblings(
                     score += qt.weight * (bh as f64).ln_1p();
                 }
             }
-            if distinct == 0 {
+            let is_compact_pkg = pkg_cand_counts
+                .get(&package_prefix(p))
+                .copied()
+                .unwrap_or(0)
+                <= 24;
+            if distinct == 0 && !is_compact_pkg {
                 return None;
             }
             let cov = 1.0 + 0.25 * (distinct.saturating_sub(1) as f64);
-            Some((score * cov * path_prior_factor(p, query), (*p).clone()))
+            Some((score.max(0.25) * cov * path_prior_factor(p, query), (*p).clone()))
         })
         .collect();
 
@@ -1179,7 +1287,39 @@ pub fn find_package_siblings(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.1.cmp(&b.1))
     });
-    scored.into_iter().take(limit).map(|(_, p)| p).collect()
+
+    // Allocate sibling slots round-robin across the top confirmed packages so a large
+    // app package (`apps/api`) never starves compact domain libraries (`packages/*`).
+    let mut by_pkg: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, path) in scored {
+        by_pkg.entry(package_prefix(&path)).or_default().push(path);
+    }
+    let ordered_pkgs: Vec<String> = ranked_pkgs
+        .into_iter()
+        .take(3)
+        .map(|(_, pkg)| pkg)
+        .collect();
+    let mut out = Vec::with_capacity(limit);
+    let mut round = 0usize;
+    while out.len() < limit {
+        let mut added_any = false;
+        for pkg in &ordered_pkgs {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(list) = by_pkg.get(pkg)
+                && let Some(p) = list.get(round)
+            {
+                out.push(p.clone());
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+        round += 1;
+    }
+    out
 }
 
 pub fn is_small_barrel(path: &str, byte_len: usize) -> bool {
