@@ -137,11 +137,12 @@ fn visit_c_children(parent: Node<'_>, src: &[u8], units: &mut Vec<RawUnit>) {
                 }
             }
             "expression_statement" => {
-                // Capture kernel EXPORT_SYMBOL*(sym) / DEFINE_*(sym) top-level macros.
+                // Capture kernel EXPORT_SYMBOL*(sym) / DEFINE_*(sym) / SYSCALL_DEFINE*(name, ...)
                 if let Ok(txt) = node.utf8_text(src)
                     && (txt.starts_with("EXPORT_SYMBOL")
                         || txt.starts_with("DEFINE_")
-                        || txt.starts_with("SYSCALL_DEFINE"))
+                        || txt.starts_with("SYSCALL_DEFINE")
+                        || txt.starts_with("COMPAT_SYSCALL_DEFINE"))
                 {
                     let name = txt
                         .split(')')
@@ -163,13 +164,98 @@ fn visit_c_children(parent: Node<'_>, src: &[u8], units: &mut Vec<RawUnit>) {
             _ => {}
         }
     }
+    // Also recover SYSCALL_DEFINE*(name, ...) / COMPAT_SYSCALL_DEFINE*(name, ...) function
+    // blocks that tree-sitter-c splits across macro + compound_statement nodes.
+    if parent.kind() == "translation_unit"
+        && let Ok(full_text) = std::str::from_utf8(src)
+    {
+        collect_kernel_syscall_defs(full_text, units);
+    }
+}
+
+fn collect_kernel_syscall_defs(source: &str, units: &mut Vec<RawUnit>) {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("SYSCALL_DEFINE") || t.starts_with("COMPAT_SYSCALL_DEFINE") {
+            let start_line = i + 1;
+            let name = t
+                .split('(')
+                .nth(1)
+                .and_then(|rest| rest.split([',', ')']).next())
+                .map(|n| format!("sys_{}", n.trim()))
+                .unwrap_or_else(|| "SYSCALL_DEFINE".to_string());
+            let mut depth: i32 = 0;
+            let mut saw_brace = false;
+            let mut end_line = start_line;
+            let mut j = i;
+            while j < lines.len() && j < i + 250 {
+                for b in lines[j].bytes() {
+                    if b == b'{' {
+                        depth += 1;
+                        saw_brace = true;
+                    } else if b == b'}' {
+                        depth -= 1;
+                    }
+                }
+                end_line = j + 1;
+                if saw_brace && depth <= 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if saw_brace && end_line > start_line {
+                units.push(RawUnit {
+                    name,
+                    range: LineRange::new(start_line, end_line),
+                    owner_headers: Vec::new(),
+                    class_context: false,
+                });
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn is_c_qualifier_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "__ro_after_init"
+            | "__init"
+            | "__exit"
+            | "__initdata"
+            | "__initconst"
+            | "__read_mostly"
+            | "__maybe_unused"
+            | "__always_inline"
+            | "__must_check"
+            | "__user"
+            | "__kernel"
+            | "__rcu"
+            | "__percpu"
+            | "__force"
+            | "__cold"
+            | "__hot"
+            | "noinline"
+            | "asmlinkage"
+            | "notrace"
+            | "static"
+            | "const"
+            | "extern"
+            | "inline"
+    )
 }
 
 fn extract_declarator_ident(node: Node<'_>, src: &[u8]) -> Option<String> {
     match node.kind() {
-        "identifier" | "type_identifier" | "field_identifier" => {
-            node.utf8_text(src).ok().map(str::to_string)
-        }
+        "identifier" | "type_identifier" | "field_identifier" => node
+            .utf8_text(src)
+            .ok()
+            .filter(|s| !is_c_qualifier_macro(s))
+            .map(str::to_string),
         "function_declarator"
         | "pointer_declarator"
         | "array_declarator"

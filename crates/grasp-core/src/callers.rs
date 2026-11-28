@@ -30,10 +30,19 @@ pub struct CallSite {
 pub struct CallerSweep {
     pub symbol: String,
     pub files_scanned: usize,
+    #[serde(default)]
+    pub non_code_files_skipped: usize,
     pub files_matched: usize,
     pub total_sites: usize,
     pub definitions: Vec<CallSite>,
     pub sites: Vec<CallSite>,
+    /// Whole-word matches inside string/template literals (e.g. `SEC("lsm/file_mprotect")`,
+    /// `name === "EnvValidationError"`), surfaced separately so dynamic bindings are never hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_sites: Vec<CallSite>,
+    /// Exact count of comment-only mentions filtered out.
+    #[serde(default)]
+    pub comment_mentions_filtered: usize,
     pub by_package: BTreeMap<String, usize>,
     pub truncated: bool,
 }
@@ -41,10 +50,12 @@ pub struct CallerSweep {
 const MAX_CALLER_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Run a 100%-exhaustive parallel code reference sweep for `symbol` across all eligible code
-/// files under `repo`, stripping comments and string literals before whole-word matching.
+/// files under `repo`, stripping comments and string literals before whole-word matching,
+/// while reporting string-literal bindings and filtered comment counts transparently.
 pub fn find_callers(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> CallerSweep {
     let inv = repo.inventory(true, |_| {});
     let paths = inv.paths.unwrap_or_default();
+    let total_paths = paths.len();
     let code_paths: Vec<String> = paths
         .into_iter()
         .filter(|p| {
@@ -53,7 +64,9 @@ pub fn find_callers(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> Ca
         })
         .collect();
     let files_scanned = code_paths.len();
-    find_callers_in_paths(repo, &code_paths, files_scanned, symbol, max_sites)
+    let mut sweep = find_callers_in_paths(repo, &code_paths, files_scanned, symbol, max_sites);
+    sweep.non_code_files_skipped = total_paths.saturating_sub(files_scanned);
+    sweep
 }
 
 /// Run a 100%-exhaustive parallel reference sweep over a pre-enumerated list of code paths
@@ -70,17 +83,26 @@ pub fn find_callers_in_paths(
         return CallerSweep {
             symbol: String::new(),
             files_scanned,
+            non_code_files_skipped: 0,
             files_matched: 0,
             total_sites: 0,
             definitions: Vec::new(),
             sites: Vec::new(),
+            string_sites: Vec::new(),
+            comment_mentions_filtered: 0,
             by_package: BTreeMap::new(),
             truncated: false,
         };
     }
 
     let sym_bytes = sym.as_bytes();
-    let per_file: Vec<(String, Vec<CallSite>)> = code_paths
+    struct FileHits {
+        path: String,
+        code_sites: Vec<CallSite>,
+        string_sites: Vec<CallSite>,
+        comment_count: usize,
+    }
+    let per_file: Vec<FileHits> = code_paths
         .par_iter()
         .filter_map(|rel| {
             let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
@@ -89,20 +111,45 @@ pub fn find_callers_in_paths(
                 return None;
             }
             let is_py = rel.ends_with(".py") || rel.ends_with(".pyi");
-            let cleaned = strip_comments_and_strings(&text, is_py);
-            let mut matched_lines: Vec<usize> = Vec::new();
-            for (idx, line) in cleaned.split('\n').enumerate() {
-                if contains_whole_word(line.as_bytes(), sym_bytes) {
-                    matched_lines.push(idx + 1);
+            let code_only = strip_comments_and_strings(&text, is_py);
+            let no_comments = strip_comments_only(&text, is_py);
+            let mut matched_code_lines: Vec<usize> = Vec::new();
+            let mut matched_string_lines: Vec<usize> = Vec::new();
+            let mut comment_count = 0usize;
+
+            let raw_lines: Vec<&str> = text.split('\n').collect();
+            let code_lines: Vec<&str> = code_only.split('\n').collect();
+            let nocomment_lines: Vec<&str> = no_comments.split('\n').collect();
+
+            for (idx, raw_line) in raw_lines.iter().enumerate() {
+                if !contains_whole_word(raw_line.as_bytes(), sym_bytes) {
+                    continue;
+                }
+                let in_code = code_lines
+                    .get(idx)
+                    .is_some_and(|l| contains_whole_word(l.as_bytes(), sym_bytes));
+                if in_code {
+                    matched_code_lines.push(idx + 1);
+                } else {
+                    let in_nocomment = nocomment_lines
+                        .get(idx)
+                        .is_some_and(|l| contains_whole_word(l.as_bytes(), sym_bytes));
+                    if in_nocomment {
+                        matched_string_lines.push(idx + 1);
+                    } else {
+                        comment_count += 1;
+                    }
                 }
             }
-            if matched_lines.is_empty() {
+            if matched_code_lines.is_empty() && matched_string_lines.is_empty() && comment_count == 0
+            {
                 return None;
             }
 
-            let raw_lines: Vec<&str> = text.split('\n').collect();
             // Lightweight Tree-sitter inspection ONLY on matched files to attach enclosing symbol names.
-            let decls: Vec<(String, usize, usize)> = if text.len() <= 512_000 {
+            let decls: Vec<(String, usize, usize)> = if text.len() <= 512_000
+                && (!matched_code_lines.is_empty() || !matched_string_lines.is_empty())
+            {
                 inspect_source(rel, &text, DEFAULT_MAX_UNIT_BYTES)
                     .units
                     .into_iter()
@@ -114,10 +161,9 @@ pub fn find_callers_in_paths(
             };
 
             let pkg = package_prefix(rel);
-            let mut file_sites = Vec::with_capacity(matched_lines.len());
-            for lno in matched_lines {
+            let make_site = |lno: usize, force_kind: Option<&'static str>| -> CallSite {
                 let raw_line = raw_lines.get(lno - 1).copied().unwrap_or("").trim();
-                let kind = classify_site_kind(raw_line, sym, rel);
+                let kind = force_kind.unwrap_or_else(|| classify_site_kind(raw_line, sym, rel));
                 let enclosing = decls
                     .iter()
                     .filter(|(_, s, e)| *s <= lno && *e >= lno)
@@ -132,33 +178,52 @@ pub fn find_callers_in_paths(
                     snippet.truncate(cut);
                     snippet.push_str("...");
                 }
-                file_sites.push(CallSite {
+                CallSite {
                     path: rel.clone(),
                     package: pkg.clone(),
                     line: lno,
                     kind: kind.to_string(),
                     enclosing,
                     snippet,
-                });
-            }
-            Some((rel.clone(), file_sites))
+                }
+            };
+            let code_sites = matched_code_lines
+                .into_iter()
+                .map(|l| make_site(l, None))
+                .collect();
+            let string_sites = matched_string_lines
+                .into_iter()
+                .map(|l| make_site(l, Some("string")))
+                .collect();
+            Some(FileHits {
+                path: rel.clone(),
+                code_sites,
+                string_sites,
+                comment_count,
+            })
         })
         .collect();
 
     let mut all_sites: Vec<CallSite> = Vec::new();
+    let mut string_sites: Vec<CallSite> = Vec::new();
     let mut definitions: Vec<CallSite> = Vec::new();
     let mut by_package: BTreeMap<String, usize> = BTreeMap::new();
     let mut matched_files: HashSet<String> = HashSet::new();
+    let mut comment_mentions_filtered = 0usize;
 
-    for (path, sites) in per_file {
-        matched_files.insert(path);
-        for s in sites {
+    for fh in per_file {
+        comment_mentions_filtered += fh.comment_count;
+        if !fh.code_sites.is_empty() {
+            matched_files.insert(fh.path);
+        }
+        for s in fh.code_sites {
             *by_package.entry(s.package.clone()).or_insert(0) += 1;
             if s.kind == "definition" || s.kind == "declaration" {
                 definitions.push(s.clone());
             }
             all_sites.push(s);
         }
+        string_sites.extend(fh.string_sites);
     }
 
     // Deterministic ordering: definitions first, then non-test implementation files, then tests.
@@ -169,6 +234,7 @@ pub fn find_callers_in_paths(
             "export" => 2,
             "call" => 3,
             "import" => 4,
+            "string" => 6,
             _ => 5,
         };
         let low = s.path.to_ascii_lowercase();
@@ -176,11 +242,13 @@ pub fn find_callers_in_paths(
             || low.contains(".spec.")
             || low.contains("/__tests__/")
             || low.ends_with("_test.go")
-            || low.contains("/tests/");
+            || low.contains("/tests/")
+            || low.contains("/selftests/");
         (kind_ord, is_test, s.path.as_str(), s.line)
     }
     definitions.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
     all_sites.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
+    string_sites.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
 
     let total_sites = all_sites.len();
     let truncated = max_sites > 0 && all_sites.len() > max_sites;
@@ -191,10 +259,13 @@ pub fn find_callers_in_paths(
     CallerSweep {
         symbol: sym.to_string(),
         files_scanned,
+        non_code_files_skipped: 0,
         files_matched: matched_files.len(),
         total_sites,
         definitions,
         sites: all_sites,
+        string_sites,
+        comment_mentions_filtered,
         by_package,
         truncated,
     }
@@ -261,28 +332,74 @@ pub struct DefinitionExcerpt {
 }
 
 /// Complete instant refactor/impact packet (`0` model calls): full definition body(ies),
-/// 100%-exhaustive AST/comment-filtered call sites grouped by package, colocated tests,
-/// and applicable `AGENTS.md` instruction files.
+/// 100%-exhaustive AST/comment-filtered call sites + string-literal bindings grouped by package,
+/// optional depth-2 transitive callers, colocated + indirect tests, and applicable `AGENTS.md` files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolImpact {
     pub symbol: String,
     pub definitions: Vec<DefinitionExcerpt>,
     pub sweep: CallerSweep,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitive_callers: Vec<CallerSweep>,
     pub colocated_tests: Vec<String>,
     pub instruction_files: Vec<String>,
 }
 
 /// Compute a complete, zero-model-call symbol impact packet in `< 400 ms` even on 97k-file repos.
 pub fn find_symbol_impact(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> SymbolImpact {
+    find_symbol_impact_depth(repo, symbol, max_sites, 1)
+}
+
+/// Compute a complete symbol impact packet with optional transitive caller expansion (`depth >= 2`).
+pub fn find_symbol_impact_depth(
+    repo: &RepoFilesystem,
+    symbol: &str,
+    max_sites: usize,
+    depth: usize,
+) -> SymbolImpact {
     let inv = repo.inventory(true, |_| {});
     let all_paths = inv.paths.unwrap_or_default();
+    let total_paths = all_paths.len();
     let eligible_set: HashSet<String> = all_paths.iter().cloned().collect();
     let code_paths: Vec<String> = all_paths
         .into_iter()
         .filter(|p| classify_file(p, None) == FileType::Code)
         .collect();
     let scanned = code_paths.len();
-    let sweep = find_callers_in_paths(repo, &code_paths, scanned, symbol, max_sites);
+    let mut sweep = find_callers_in_paths(repo, &code_paths, scanned, symbol, max_sites);
+    sweep.non_code_files_skipped = total_paths.saturating_sub(scanned);
+
+    // Optional depth-2 transitive callers: expand up to 4 distinct enclosing wrapper functions
+    // that call `symbol` (e.g. `verifyTurnstile -> createTurnstileMiddleware -> apps`).
+    let mut transitive_callers = Vec::new();
+    if depth >= 2 {
+        let mut wrappers: Vec<String> = Vec::new();
+        for s in &sweep.sites {
+            if s.kind != "call" {
+                continue;
+            }
+            if let Some(enc) = &s.enclosing {
+                let name = enc.split('@').next().unwrap_or(enc);
+                let short = name.rsplit(['.', ':']).next().unwrap_or(name);
+                if short.len() >= 5
+                    && short != symbol
+                    && !wrappers.iter().any(|w| w == short)
+                {
+                    wrappers.push(short.to_string());
+                    if wrappers.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        for w in wrappers {
+            let mut w_sw = find_callers_in_paths(repo, &code_paths, scanned, &w, 80);
+            w_sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
+            if w_sw.total_sites > 0 {
+                transitive_callers.push(w_sw);
+            }
+        }
+    }
 
     // Extract full line-numbered definition bodies (up to 4 definitions/declarations).
     let mut def_excerpts = Vec::new();
@@ -327,15 +444,31 @@ pub fn find_symbol_impact(repo: &RepoFilesystem, symbol: &str, max_sites: usize)
         });
     }
 
-    // Discover colocated unit test files for every affected implementation file.
+    // Discover BOTH colocated tests AND indirect tests referencing `symbol` in code or string sites.
     let mut test_files: HashSet<String> = HashSet::new();
-    let affected_files: HashSet<&str> = sweep.sites.iter().map(|s| s.path.as_str()).collect();
+    let affected_files: HashSet<&str> = sweep
+        .sites
+        .iter()
+        .chain(sweep.string_sites.iter())
+        .map(|s| s.path.as_str())
+        .collect();
     for path in &affected_files {
+        let low = path.to_ascii_lowercase();
+        if low.contains(".test.")
+            || low.contains(".spec.")
+            || low.contains("/__tests__/")
+            || low.ends_with("_test.go")
+            || low.contains("/tests/")
+            || low.contains("/selftests/")
+        {
+            test_files.insert((*path).to_string());
+            continue;
+        }
         let p = Path::new(path);
         let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("");
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if stem.is_empty() || stem.ends_with(".test") || stem.ends_with(".spec") || stem.ends_with("_test") {
+        if stem.is_empty() {
             continue;
         }
         let mut cands = vec![
@@ -388,22 +521,31 @@ pub fn find_symbol_impact(repo: &RepoFilesystem, symbol: &str, max_sites: usize)
         symbol: symbol.to_string(),
         definitions: def_excerpts,
         sweep,
+        transitive_callers,
         colocated_tests,
         instruction_files,
     }
 }
 
 /// Render a complete `SymbolImpact` packet with line-numbered definition bodies,
-/// 100%-exhaustive grouped call sites, colocated test files, and `AGENTS.md` pointers.
+/// 100%-exhaustive grouped code sites + string-literal bindings + filtered comment count,
+/// colocated/indirect tests, transitive callers, and `AGENTS.md` pointers.
 pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     let mut lines = Vec::new();
+    let skip_note = if impact.sweep.non_code_files_skipped > 0 {
+        format!(", {} non-code files skipped", impact.sweep.non_code_files_skipped)
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "grasp impact `{}`: {} definition(s), {} code sites across {} files (scanned {} code files; 100% repo sweep, AST/comment-filtered).",
+        "grasp impact `{}`: {} definition(s), {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}; 100% code sweep).",
         impact.symbol,
         impact.definitions.len(),
         impact.sweep.total_sites,
         impact.sweep.files_matched,
-        impact.sweep.files_scanned
+        impact.sweep.string_sites.len(),
+        impact.sweep.comment_mentions_filtered,
+        impact.sweep.files_scanned,
     ));
     if !impact.instruction_files.is_empty() {
         let quoted: Vec<String> = impact
@@ -428,8 +570,31 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     }
     if !impact.colocated_tests.is_empty() {
         lines.push(format!(
-            "Colocated tests: {}",
+            "Tests exercising `{}` (colocated + indirect): {}",
+            impact.symbol,
             impact.colocated_tests.join(", ")
+        ));
+    } else {
+        lines.push(format!(
+            "Tests exercising `{}`: none found (untested symbol).",
+            impact.symbol
+        ));
+    }
+
+    // Warn when definitions exist in >1 distinct package so same-named private helpers aren't conflated.
+    let def_pkgs: HashSet<&str> = impact
+        .sweep
+        .definitions
+        .iter()
+        .map(|d| d.package.as_str())
+        .collect();
+    if def_pkgs.len() > 1 {
+        let mut list: Vec<&str> = def_pkgs.into_iter().collect();
+        list.sort();
+        lines.push(format!(
+            "Note: multiple packages define `{}` ({}); check imports before merging refactor edits.",
+            impact.symbol,
+            list.join(", ")
         ));
     }
 
@@ -447,7 +612,7 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     }
 
     lines.push(String::new());
-    lines.push("All code sites (100% repo sweep):".into());
+    lines.push("All code sites (100% code sweep):".into());
     for s in &impact.sweep.sites {
         let enc = s
             .enclosing
@@ -459,8 +624,313 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             s.path, s.line, enc, s.kind, s.snippet
         ));
     }
+    if !impact.sweep.string_sites.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "String-literal / dynamic references ({} site(s) — check for string-keyed contracts/hooks):",
+            impact.sweep.string_sites.len()
+        ));
+        for s in &impact.sweep.string_sites {
+            let enc = s
+                .enclosing
+                .as_deref()
+                .map(|e| format!(" [{e}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {}:{}{} (string): {}",
+                s.path, s.line, enc, s.snippet
+            ));
+        }
+    }
+    for tr in &impact.transitive_callers {
+        lines.push(String::new());
+        lines.push(format!(
+            "Transitive depth-2 callers via `{}` ({} sites across {} files):",
+            tr.symbol, tr.total_sites, tr.files_matched
+        ));
+        for s in tr.sites.iter().take(30) {
+            let enc = s
+                .enclosing
+                .as_deref()
+                .map(|e| format!(" [{e}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {}:{}{} ({}): {}",
+                s.path, s.line, enc, s.kind, s.snippet
+            ));
+        }
+    }
     lines.push("End impact.".into());
     format!("{}\n", lines.join("\n"))
+}
+
+/// Compact grep-style output for `grasp callers --format grep` / `grasp impact --format grep`.
+pub fn render_caller_sweep_grep(sweep: &CallerSweep) -> String {
+    let mut lines = Vec::new();
+    for s in sweep.sites.iter().chain(sweep.string_sites.iter()) {
+        let enc = s
+            .enclosing
+            .as_deref()
+            .map(|e| format!(" [{e}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{}:{}:{} ({}): {}",
+            s.path, s.line, enc, s.kind, s.snippet
+        ));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
+}
+
+/// Instant AST-enriched regex grep result (`grasp grep <PATTERN> [root]`, 0 model calls).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrepResult {
+    pub pattern: String,
+    pub files_scanned: usize,
+    pub files_matched: usize,
+    pub total_matches: usize,
+    pub by_package: BTreeMap<String, usize>,
+    pub instruction_files: Vec<String>,
+    pub matches: Vec<CallSite>,
+    pub truncated: bool,
+}
+
+/// Run an instant parallel regex search across all eligible code/config (and optional docs)
+/// files, enriching every match with Tree-sitter enclosing symbol, code/string/comment kind,
+/// per-package counts, and applicable `AGENTS.md` files (0 model calls).
+pub fn grep_pattern(
+    repo: &RepoFilesystem,
+    pattern: &str,
+    code_only: bool,
+    include_docs: bool,
+    max_matches: usize,
+) -> Result<GrepResult, regex::Error> {
+    let re = regex::Regex::new(pattern)?;
+    let inv = repo.inventory(true, |_| {});
+    let all_paths = inv.paths.unwrap_or_default();
+    let scan_paths: Vec<String> = all_paths
+        .into_iter()
+        .filter(|p| {
+            let ft = classify_file(p, None);
+            ft == FileType::Code
+                || ft == FileType::Config
+                || (include_docs && ft == FileType::Docs)
+        })
+        .collect();
+    let files_scanned = scan_paths.len();
+
+    let per_file: Vec<(String, Vec<CallSite>)> = scan_paths
+        .par_iter()
+        .filter_map(|rel| {
+            let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
+            if !re.is_match(&text) {
+                return None;
+            }
+            let is_py = rel.ends_with(".py") || rel.ends_with(".pyi");
+            let is_code = classify_file(rel, None) == FileType::Code;
+            let stripped_both = if is_code {
+                Some(strip_comments_and_strings(&text, is_py))
+            } else {
+                None
+            };
+            let stripped_comm = if is_code {
+                Some(strip_comments_only(&text, is_py))
+            } else {
+                None
+            };
+
+            let raw_lines: Vec<&str> = text.split('\n').collect();
+            let code_lines: Option<Vec<&str>> =
+                stripped_both.as_deref().map(|s| s.split('\n').collect());
+            let nc_lines: Option<Vec<&str>> =
+                stripped_comm.as_deref().map(|s| s.split('\n').collect());
+
+            let mut hits: Vec<(usize, &'static str)> = Vec::new();
+            for (idx, line) in raw_lines.iter().enumerate() {
+                if !re.is_match(line) {
+                    continue;
+                }
+                let kind = if let (Some(cl), Some(nl)) = (&code_lines, &nc_lines) {
+                    if cl.get(idx).is_some_and(|l| re.is_match(l)) {
+                        "code"
+                    } else if nl.get(idx).is_some_and(|l| re.is_match(l)) {
+                        "string"
+                    } else {
+                        "comment"
+                    }
+                } else {
+                    "text"
+                };
+                if code_only && kind != "code" {
+                    continue;
+                }
+                hits.push((idx + 1, kind));
+            }
+            if hits.is_empty() {
+                return None;
+            }
+            let decls: Vec<(String, usize, usize)> = if is_code && text.len() <= 512_000 {
+                inspect_source(rel, &text, DEFAULT_MAX_UNIT_BYTES)
+                    .units
+                    .into_iter()
+                    .filter(|u| !u.class_context && u.name != "source" && u.name != "imports")
+                    .map(|u| (u.name, u.range.start_line, u.range.end_line))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pkg = package_prefix(rel);
+            let sites = hits
+                .into_iter()
+                .map(|(lno, kind)| {
+                    let enclosing = decls
+                        .iter()
+                        .filter(|(_, s, e)| *s <= lno && *e >= lno)
+                        .min_by_key(|(_, s, e)| e.saturating_sub(*s))
+                        .map(|(n, s, _)| format!("{n}@{s}"));
+                    let mut snippet = raw_lines.get(lno - 1).copied().unwrap_or("").trim().to_string();
+                    if snippet.len() > 180 {
+                        let mut cut = 180;
+                        while cut > 0 && !snippet.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        snippet.truncate(cut);
+                        snippet.push_str("...");
+                    }
+                    CallSite {
+                        path: rel.clone(),
+                        package: pkg.clone(),
+                        line: lno,
+                        kind: kind.to_string(),
+                        enclosing,
+                        snippet,
+                    }
+                })
+                .collect();
+            Some((rel.clone(), sites))
+        })
+        .collect();
+
+    let mut matches: Vec<CallSite> = Vec::new();
+    let mut by_package: BTreeMap<String, usize> = BTreeMap::new();
+    let mut matched_files: HashSet<String> = HashSet::new();
+    for (p, sites) in per_file {
+        matched_files.insert(p);
+        for s in sites {
+            *by_package.entry(s.package.clone()).or_insert(0) += 1;
+            matches.push(s);
+        }
+    }
+    matches.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    let total_matches = matches.len();
+    let truncated = max_matches > 0 && matches.len() > max_matches;
+    if truncated {
+        matches.truncate(max_matches);
+    }
+
+    let mut instr_dirs: HashSet<String> = HashSet::new();
+    instr_dirs.insert(String::new());
+    for p in &matched_files {
+        let mut cur = Path::new(p).parent();
+        while let Some(d) = cur {
+            instr_dirs.insert(d.to_string_lossy().replace('\\', "/"));
+            cur = d.parent();
+        }
+    }
+    let mut instruction_files: Vec<String> = Vec::new();
+    for dir in instr_dirs {
+        let rel = if dir.is_empty() {
+            "AGENTS.md".to_string()
+        } else {
+            format!("{dir}/AGENTS.md")
+        };
+        if repo.lookup_instruction_file(&rel).unwrap_or(false) {
+            instruction_files.push(rel);
+        }
+    }
+    instruction_files.sort();
+
+    Ok(GrepResult {
+        pattern: pattern.to_string(),
+        files_scanned,
+        files_matched: matched_files.len(),
+        total_matches,
+        by_package,
+        instruction_files,
+        matches,
+        truncated,
+    })
+}
+
+pub fn render_grep_result_text(res: &GrepResult) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "grasp grep `{}`: {} match(es) across {} file(s) (scanned {} files).",
+        res.pattern, res.total_matches, res.files_matched, res.files_scanned
+    ));
+    if !res.instruction_files.is_empty() {
+        let quoted: Vec<String> = res
+            .instruction_files
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect();
+        lines.push(format!(
+            "Repo instructions (AGENTS.md): {} (read before editing).",
+            quoted.join(", ")
+        ));
+    }
+    if !res.by_package.is_empty() {
+        let mut pkgs: Vec<(&String, &usize)> = res.by_package.iter().collect();
+        pkgs.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let summary: Vec<String> = pkgs
+            .into_iter()
+            .take(12)
+            .map(|(p, c)| format!("{p}: {c}"))
+            .collect();
+        lines.push(format!("By package: {}", summary.join(", ")));
+    }
+    for s in &res.matches {
+        let enc = s
+            .enclosing
+            .as_deref()
+            .map(|e| format!(" [{e}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {}:{}{} ({}): {}",
+            s.path, s.line, enc, s.kind, s.snippet
+        ));
+    }
+    if res.truncated {
+        lines.push(format!(
+            "... (showing {} of {} matches; pass --max-matches 0 for all).",
+            res.matches.len(),
+            res.total_matches
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+pub fn render_grep_result_compact(res: &GrepResult) -> String {
+    let mut lines = Vec::new();
+    for s in &res.matches {
+        let enc = s
+            .enclosing
+            .as_deref()
+            .map(|e| format!(" [{e}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{}:{}:{} ({}): {}",
+            s.path, s.line, enc, s.kind, s.snippet
+        ));
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    }
 }
 
 /// Extract function/helper identifiers invoked via `ident(` inside source text.
@@ -568,8 +1038,98 @@ pub fn render_caller_sweep_text(sweep: &CallerSweep) -> String {
             s.path, s.line, enc, s.kind, s.snippet
         ));
     }
+    if !sweep.string_sites.is_empty() {
+        lines.push(format!(
+            "String-literal / dynamic references ({} site(s)):",
+            sweep.string_sites.len()
+        ));
+        for s in &sweep.string_sites {
+            let enc = s
+                .enclosing
+                .as_deref()
+                .map(|e| format!(" [{e}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  {}:{}{} (string): {}",
+                s.path, s.line, enc, s.snippet
+            ));
+        }
+    }
+    if sweep.comment_mentions_filtered > 0 || sweep.non_code_files_skipped > 0 {
+        lines.push(format!(
+            "Scope note: filtered {} comment-only mention(s); {} non-code file(s) skipped (use `grasp grep` for docs/config).",
+            sweep.comment_mentions_filtered, sweep.non_code_files_skipped
+        ));
+    }
 
     format!("{}\n", lines.join("\n"))
+}
+
+/// Strip comments ONLY (preserving string literals verbatim) while maintaining exact `\n` lines.
+pub fn strip_comments_only(src: &str, is_python: bool) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        let c = bytes[i];
+        let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+        if is_python {
+            if c == b'#' {
+                while i < n && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            }
+        } else {
+            if c == b'/' && nxt == b'/' {
+                while i < n && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+                continue;
+            }
+            if c == b'/' && nxt == b'*' {
+                out.extend_from_slice(b"  ");
+                i += 2;
+                while i < n {
+                    if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                        out.extend_from_slice(b"  ");
+                        i += 2;
+                        break;
+                    }
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if c == b'"' || c == b'`' || (c == b'\'' && should_start_single_quote(bytes, i, is_python)) {
+            let q = c;
+            out.push(c);
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    out.push(bytes[i]);
+                    out.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                out.push(bytes[i]);
+                let ch = bytes[i];
+                i += 1;
+                if ch == q || (ch == b'\n' && q != b'`') {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
 }
 
 fn is_code_identifier(tok: &str) -> bool {

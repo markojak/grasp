@@ -68,6 +68,8 @@ pub struct SearchOptions {
     pub exhaustive: bool,
     /// Optional cap on returned files (`--max-files N`).
     pub max_files: Option<usize>,
+    /// Fast low-latency semantic mode (~5-8s cold: 16 seeds, single Stage-1 wave, top-4 Stage 3).
+    pub fast: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -367,11 +369,13 @@ where
     let mut all_code_paths: Vec<String> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
+            let seed_budget = if options.fast { 16 } else { HYBRID_FILE_SEEDS };
+            let dir_budget = if options.fast { 4 } else { HYBRID_CONCEPTUAL_DIRS };
             let plan = build_hybrid_plan(
                 &repo,
                 &options.query,
-                HYBRID_FILE_SEEDS,
-                HYBRID_CONCEPTUAL_DIRS,
+                seed_budget,
+                dir_budget,
             );
             lexical_match_files = plan.lexical_match_files;
             all_code_paths = plan
@@ -657,8 +661,12 @@ where
                     }
                 }
 
-                // Score newly discovered sibling/import/caller/peer neighbor files (cap 36).
-                extra_paths.truncate(36);
+                // Score newly discovered sibling/import/caller/peer neighbor files (skipped in --fast mode).
+                if options.fast {
+                    extra_paths.clear();
+                } else {
+                    extra_paths.truncate(36);
+                }
                 if !extra_paths.is_empty() && !stop && !cancelled.load(Ordering::Relaxed) {
                     let neighbor_snaps: Vec<Snapshot> = extra_paths
                         .into_par_iter()
@@ -1356,11 +1364,13 @@ where
     } else {
         ordered.len().min(MAX_ASSESS_FILES * 2)
     };
+    let max_deep = if options.fast { 4 } else { MAX_DEEP_SELECT_FILES };
     let mut assessed_map: HashMap<String, (Vec<String>, Option<f64>)> = HashMap::new();
     let run_stage2 = !stop
+        && !options.fast
         && !cancelled.load(Ordering::Relaxed)
         && assess_limit > 0
-        && (strategy != RetrievalStrategy::Hybrid || ordered.len() > MAX_DEEP_SELECT_FILES);
+        && (strategy != RetrievalStrategy::Hybrid || ordered.len() > max_deep);
 
     if run_stage2 {
         evaluator.set_phase(PHASE_ASSESSING);
@@ -1599,7 +1609,7 @@ where
     let deep_count = if strategy == RetrievalStrategy::Hybrid {
         let qualified = ordered
             .iter()
-            .take(MAX_DEEP_SELECT_FILES)
+            .take(max_deep)
             .filter(|c| {
                 let stage2_ok = c.score >= 0.85
                     || promoted_orchestrators.contains(&c.path)
@@ -1610,7 +1620,7 @@ where
                 c.score >= adaptive_floor && stage2_ok
             })
             .count();
-        qualified.max(ordered.len().min(3)).min(MAX_DEEP_SELECT_FILES)
+        qualified.max(ordered.len().min(3)).min(max_deep)
     } else {
         ordered.len().min(MAX_DEEP_SELECT_FILES * 2)
     };
@@ -2377,7 +2387,7 @@ where
             .collect();
         let top_excerpt_src: String = final_files
             .iter()
-            .take(4)
+            .take(10)
             .flat_map(|f| f.excerpts.iter().map(|e| e.source.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2467,32 +2477,41 @@ where
     }
 
     // `--exhaustive`: attach 100%-exhaustive AST/comment-filtered caller sweeps for up to 2
-    // primary discovered symbols in the top results when no sweep was already emitted.
+    // primary discovered symbols in the top results, ranked by query-term overlap so actionable
+    // functions/contracts (`createRequestLogger`, `CreateLoggerOptions`) beat generic wrappers.
     if options.exhaustive && caller_sweeps.is_empty() && !all_code_paths.is_empty() {
-        let mut discovered_syms: Vec<String> = Vec::new();
-        for f in final_files.iter().take(2) {
+        let q_terms_ex = extract_weighted_terms(&options.query);
+        let mut sym_candidates: Vec<(usize, String)> = Vec::new();
+        let mut seen_syms: HashSet<String> = HashSet::new();
+        for f in final_files.iter().take(4) {
             for l in &f.leads {
                 let short = l.name.rsplit(['.', ':']).next().unwrap_or(&l.name);
                 if short.len() >= 6
-                    && !discovered_syms.iter().any(|s| s == short)
                     && (short.contains('_')
                         || short
                             .as_bytes()
                             .windows(2)
                             .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase()))
+                    && seen_syms.insert(short.to_string())
                 {
-                    discovered_syms.push(short.to_string());
-                    if discovered_syms.len() >= 2 {
-                        break;
-                    }
+                    let low = short.to_ascii_lowercase();
+                    let q_overlap = q_terms_ex
+                        .iter()
+                        .filter(|qt| {
+                            qt.term.len() >= 4
+                                && (low.contains(&qt.term)
+                                    || (qt.term.is_ascii()
+                                        && qt.term.len() >= 5
+                                        && low.contains(&qt.term[..5])))
+                        })
+                        .count();
+                    sym_candidates.push((q_overlap, short.to_string()));
                 }
             }
-            if discovered_syms.len() >= 2 {
-                break;
-            }
         }
+        sym_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let scanned_n = all_code_paths.len();
-        for sym in discovered_syms {
+        for (_, sym) in sym_candidates.into_iter().take(2) {
             let sw = crate::callers::find_callers_in_paths(
                 &repo, &all_code_paths, scanned_n, &sym, 120,
             );

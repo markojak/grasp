@@ -245,6 +245,10 @@ struct Cli {
     #[arg(long, value_name = "N")]
     max_files: Option<usize>,
 
+    /// Low-latency semantic mode (~5-8s cold: 16 seeds, single wave, top-4 deep selection)
+    #[arg(long)]
+    fast: bool,
+
     #[command(flatten)]
     policy: PolicyArgs,
 }
@@ -359,7 +363,7 @@ enum Commands {
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Show full definition body, 100% of AST/comment-filtered call sites, colocated tests, and AGENTS.md for a symbol (0 model calls)
+    /// Show full definition body, 100% of AST/comment-filtered call sites + string bindings, tests, and AGENTS.md for a symbol (0 model calls)
     #[command(visible_alias = "def")]
     Impact {
         /// Exact symbol identifier to inspect (e.g. `verifyTurnstile`, `receive_fd`)
@@ -369,6 +373,29 @@ enum Commands {
         /// Maximum call sites to print (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_sites: usize,
+        /// Call-graph depth (1 = direct sites, 2 = also expand enclosing wrapper callers)
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        #[command(flatten)]
+        policy: PolicyArgs,
+    },
+    /// Instant AST-enriched regex search with enclosing symbols, code/string/comment tags, package counts, and AGENTS.md (0 model calls)
+    Grep {
+        /// Regular expression pattern to search for
+        pattern: String,
+        /// Target repository directory (defaults to current working directory)
+        root: Option<PathBuf>,
+        /// Only return matches in executable code (skip strings and comments)
+        #[arg(long)]
+        code_only: bool,
+        /// Also search documentation files (`*.md`, `*.rst`, etc.)
+        #[arg(long)]
+        docs: bool,
+        /// Maximum matches to print (0 = unlimited)
+        #[arg(long, default_value_t = 200)]
+        max_matches: usize,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
@@ -582,9 +609,8 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let sweep = grasp_core::callers::find_callers(&repo, &symbol, max_sites);
                 let out = match format {
                     OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&sweep)?),
-                    OutputFormat::Text | OutputFormat::Grep => {
-                        grasp_core::callers::render_caller_sweep_text(&sweep)
-                    }
+                    OutputFormat::Grep => grasp_core::callers::render_caller_sweep_grep(&sweep),
+                    OutputFormat::Text => grasp_core::callers::render_caller_sweep_text(&sweep),
                 };
                 write_stdout_clean(&out)?;
                 Ok(ExitCode::SUCCESS)
@@ -593,6 +619,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 symbol,
                 root,
                 max_sites,
+                depth,
                 format,
                 policy,
             } => {
@@ -600,12 +627,43 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let fs_policy = policy.into_policy()?;
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
-                let impact = grasp_core::callers::find_symbol_impact(&repo, &symbol, max_sites);
+                let impact =
+                    grasp_core::callers::find_symbol_impact_depth(&repo, &symbol, max_sites, depth);
                 let out = match format {
                     OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&impact)?),
-                    OutputFormat::Text | OutputFormat::Grep => {
-                        grasp_core::callers::render_symbol_impact_text(&impact)
+                    OutputFormat::Grep => {
+                        grasp_core::callers::render_caller_sweep_grep(&impact.sweep)
                     }
+                    OutputFormat::Text => grasp_core::callers::render_symbol_impact_text(&impact),
+                };
+                write_stdout_clean(&out)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Grep {
+                pattern,
+                root,
+                code_only,
+                docs,
+                max_matches,
+                format,
+                policy,
+            } => {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
+                let fs_policy = policy.into_policy()?;
+                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
+                    .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
+                let res = grasp_core::callers::grep_pattern(
+                    &repo,
+                    &pattern,
+                    code_only,
+                    docs,
+                    max_matches,
+                )
+                .map_err(|e| anyhow!("invalid regex pattern `{pattern}`: {e}"))?;
+                let out = match format {
+                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&res)?),
+                    OutputFormat::Grep => grasp_core::callers::render_grep_result_compact(&res),
+                    OutputFormat::Text => grasp_core::callers::render_grep_result_text(&res),
                 };
                 write_stdout_clean(&out)?;
                 Ok(ExitCode::SUCCESS)
@@ -805,6 +863,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             callers: cli.callers,
             exhaustive: cli.exhaustive,
             max_files: cli.max_files,
+            fast: cli.fast,
         },
         evaluator,
         search_cancelled,
