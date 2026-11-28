@@ -1,5 +1,7 @@
 #[cfg(feature = "lang-astro")]
 pub mod astro;
+#[cfg(feature = "lang-c")]
+pub mod c_lang;
 #[cfg(feature = "lang-go")]
 pub mod go;
 #[cfg(feature = "lang-python")]
@@ -29,6 +31,7 @@ pub enum LanguageKind {
     Python,
     Go,
     Astro,
+    C,
     Text,
 }
 
@@ -126,6 +129,7 @@ pub fn resolve_language(path: &str, source: &str) -> LanguageKind {
             "py" | "pyi" | "pyw" => LanguageKind::Python,
             "go" => LanguageKind::Go,
             "astro" => LanguageKind::Astro,
+            "c" | "h" => LanguageKind::C,
             _ => LanguageKind::Text,
         };
     }
@@ -233,6 +237,8 @@ pub fn inspect_source(path: &str, source: &str, max_unit_bytes: usize) -> Inspec
         LanguageKind::Go => go::parse_go(source),
         #[cfg(feature = "lang-astro")]
         LanguageKind::Astro => astro::parse_astro(source),
+        #[cfg(feature = "lang-c")]
+        LanguageKind::C => c_lang::parse_c(source),
         _ => None,
     };
 
@@ -244,7 +250,8 @@ pub fn inspect_source(path: &str, source: &str, max_unit_bytes: usize) -> Inspec
         ) || (lang == LanguageKind::Rust && cfg!(feature = "lang-rust"))
             || (lang == LanguageKind::Python && cfg!(feature = "lang-python"))
             || (lang == LanguageKind::Go && cfg!(feature = "lang-go"))
-            || (lang == LanguageKind::Astro && cfg!(feature = "lang-astro"));
+            || (lang == LanguageKind::Astro && cfg!(feature = "lang-astro"))
+            || (lang == LanguageKind::C && cfg!(feature = "lang-c"));
         return text_fallback(if supported { "syntax" } else { "unsupported" }, Vec::new());
     };
 
@@ -386,22 +393,31 @@ pub fn build_file_preview(
     let inspection = inspect_source(path, source, source.len().max(DEFAULT_MAX_UNIT_BYTES));
     let lines: Vec<&str> = source.split('\n').collect();
     let tokens = extract_query_tokens(query);
+    let literal_ids = crate::callers::extract_literal_identifiers(query);
 
-    // Score every declaration unit by query-term hits in BOTH its name (3x) and body (1x)
-    // so large orchestrator/handler files surface the exact matching function bodies in Stage 1.
+    // Score every declaration unit by exact literal identifier hits (30x!), declaration name
+    // hits (6x), and distinct query-term body hits (2x). Ignore catch-all `source` chunks here
+    // so text-fallback files use true line-level anchored windows instead of lines 1..52 headers!
     let mut scored_units: Vec<(usize, &SourceUnit)> = inspection
         .units
         .iter()
-        .filter(|u| !u.class_context && u.name != "imports")
+        .filter(|u| !u.class_context && u.name != "imports" && u.name != "source")
         .filter_map(|u| {
             let mut hits = 0usize;
             if unit_matches_query(&u.name, &tokens) {
                 hits += 6;
             }
-            let body_lower = source
+            let body = source
                 .get(u.source_byte_start..u.source_byte_end)
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
+            for lit in &literal_ids {
+                if u.name == *lit || u.name.ends_with(&format!(".{lit}")) {
+                    hits += 40;
+                } else if body.contains(lit.as_str()) {
+                    hits += 25;
+                }
+            }
+            let body_lower = body.to_ascii_lowercase();
             let mut distinct_body = 0usize;
             for tok in &tokens {
                 if tok.len() >= 3 && body_lower.contains(tok.as_str()) {
@@ -489,8 +505,8 @@ pub fn build_file_preview(
         "opening",
     );
 
-    // 2. Query-matched declarations (name + body match across all supported languages),
-    //    or top disjoint 16-line line-level query windows for YAML/JSON/TOML/unknown files.
+    // 2. Query-matched declarations (anchored on exact literal identifiers when a function is
+    //    large), or top disjoint 18-line literal/query windows for text/YAML/non-AST files.
     let mut had_query_window = !matched_units.is_empty();
     if !matched_units.is_empty() {
         let remaining = builder.remaining();
@@ -499,20 +515,35 @@ pub fn build_file_preview(
             if let Some(hdr) = u.owner_headers.last() {
                 builder.push_window(hdr.start_line, hdr.end_line, (per_match / 4).min(300), "owner");
             }
-            builder.push_window(
-                u.range.start_line,
-                u.range.end_line,
-                per_match,
-                &format!("match {}", u.name),
-            );
+            // If this declaration is tall (> 36 lines) and a literal query identifier sits deep
+            // inside its body, slide the preview window directly onto those matching lines!
+            let decl_len = u.range.end_line.saturating_sub(u.range.start_line) + 1;
+            let (ws, we) = if decl_len > 36 && !literal_ids.is_empty() {
+                let s0 = u.range.start_line.saturating_sub(1).min(lines.len());
+                let e0 = u.range.end_line.min(lines.len());
+                let hit_line = (s0..e0).find(|&idx| {
+                    literal_ids.iter().any(|lit| lines[idx].contains(lit.as_str()))
+                });
+                if let Some(hl) = hit_line {
+                    let line1 = hl + 1;
+                    let start = line1.saturating_sub(6).max(u.range.start_line);
+                    let end = (line1 + 16).min(u.range.end_line);
+                    (start, end)
+                } else {
+                    (u.range.start_line, u.range.end_line)
+                }
+            } else {
+                (u.range.start_line, u.range.end_line)
+            };
+            builder.push_window(ws, we, per_match, &format!("match {}", u.name));
         }
-    } else if !tokens.is_empty() && lines.len() > 24 {
-        let win_len = 16usize.min(lines.len());
+    } else if (!tokens.is_empty() || !literal_ids.is_empty()) && lines.len() > 24 {
+        let win_len = 18usize.min(lines.len());
         let lower_lines: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
         let mut best_windows: Vec<(usize, usize)> = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut best_s = None;
-            let mut best_hits = 0usize;
+            let mut best_score = 0usize;
             for cand in 12..=lines.len().saturating_sub(win_len) {
                 if best_windows
                     .iter()
@@ -521,6 +552,10 @@ pub fn build_file_preview(
                     continue;
                 }
                 let end = cand + win_len;
+                let lit_hits = literal_ids
+                    .iter()
+                    .filter(|lit| lines[cand..end].iter().any(|l| l.contains(lit.as_str())))
+                    .count();
                 let distinct = tokens
                     .iter()
                     .filter(|tok| {
@@ -530,8 +565,9 @@ pub fn build_file_preview(
                                 .any(|l| l.contains(tok.as_str()))
                     })
                     .count();
-                if distinct > best_hits {
-                    best_hits = distinct;
+                let score = lit_hits * 12 + distinct * 2;
+                if score > best_score {
+                    best_score = score;
                     best_s = Some(cand);
                 }
             }

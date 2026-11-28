@@ -572,19 +572,25 @@ pub fn render_result_text(
         "relevant files"
     };
     let sym_note = if no_locations {
-        "top-K sample — pair with rg for exhaustive sweeps"
+        "top-K sample — pair with `grasp callers <SYMBOL>` or rg for exhaustive sweeps"
     } else {
-        "top-K sample — pair with rg for exhaustive sweeps; symbols: name@start-end"
+        "top-K sample — pair with `grasp callers <SYMBOL>` or rg for exhaustive sweeps; symbols: name@start-end"
+    };
+    let lex_note = if result.lexical_match_files > prepared.len() {
+        format!("; {} repo files matched query terms", result.lexical_match_files)
+    } else {
+        String::new()
     };
     lines.push(format!(
-        "grasp: {} {}{} ({sym_note}).",
+        "grasp: {} {}{}{} ({sym_note}).",
         prepared.len(),
         unit_noun,
         if result.status != RetrievalStatus::Complete {
             "; discovery incomplete"
         } else {
             ""
-        }
+        },
+        lex_note
     ));
 
     if prepared.is_empty() && result.status == RetrievalStatus::Complete {
@@ -819,8 +825,22 @@ pub fn render_result_text(
                     decl.end_line
                 ));
             }
+            let mut cur_line_no = ex.start_line;
             for l in rendered_src.split('\n') {
-                lines.push(l.to_string());
+                if l.starts_with("... (") {
+                    lines.push(l.to_string());
+                    // Advance line counter across inline omission marker `... (N lines omitted: lines A-B; ...)`
+                    if let Some(rest) = l.split("lines ").nth(1)
+                        && let Some(range_tok) = rest.split([';', ')']).next()
+                        && let Some((_, end_tok)) = range_tok.split_once('-')
+                        && let Ok(omitted_end) = end_tok.trim().parse::<usize>()
+                    {
+                        cur_line_no = omitted_end + 1;
+                    }
+                } else {
+                    lines.push(format!("{cur_line_no:>5} | {l}"));
+                    cur_line_no += 1;
+                }
             }
             if ex.partial && !has_inline_omission {
                 if let Some(decl) = enclosing_decl {
@@ -846,6 +866,15 @@ pub fn render_result_text(
                 }
             }
             lines.push(fence);
+        }
+    }
+
+    if !result.caller_sweeps.is_empty() {
+        for sw in &result.caller_sweeps {
+            lines.push(String::new());
+            for l in crate::callers::render_caller_sweep_text(sw).trim_end().split('\n') {
+                lines.push(l.to_string());
+            }
         }
     }
 
@@ -1055,6 +1084,8 @@ mod tests {
             additional_leads: vec!["src/overflow.rs".into()],
             additional_lead_symbols: std::collections::BTreeMap::new(),
             omitted_candidates: 3,
+            lexical_match_files: 10,
+            caller_sweeps: vec![],
             repository_context: RepositoryContext {
                 instruction_files: vec![],
                 instruction_lookup_incomplete: false,

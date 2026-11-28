@@ -52,3 +52,4 @@ Each round `HC<N>` follows a strict keep/discard loop:
 | Round | Commit | Agent UX (/10) | Must Recall | Rank-1 (MRR) | Holdout ECE | Call-Site Comp. | Agent Tokens vs Base | Frontier Pass Lift | Decision |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `HC0` | `8efd744` | `4.2 / 10` | `0.898` (T1) | `0.944` (T1) | `0.264` / `0.606` | `15.6%` (`61/392`) | `-15%` to `-31%` | `0 pp` (9/9) | Baseline |
+| `HC1` | *this commit* | *panel after HC2/HC3* | `0.898` (T1) | `0.944` (T1) | `0.264` / `0.606` | **`100.0%` (`392/392`, 0 FP)** | `-15%` to `-31%` | `0 pp` (9/9) | **KEEP** |

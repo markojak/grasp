@@ -17,7 +17,7 @@ Pass a natural-language behavioral question and an optional root directory (defa
 
 ### Query phrasing
 - **Prefer one comprehensive behavioral query** over multiple sequential `grasp` calls. Once `grasp` returns ranked files and excerpts, switch to direct file reads and targeted `rg` for follow-up details.
-- **Not an exhaustive reference finder:** `grasp` returns a ranked top-K semantic sample (plus overflow high-scoring path leads). Whenever a task requires updating *every* caller, boundary, import, or symbol reference across a repository, follow `grasp` with `rg` on the discovered symbol names to guarantee 100% call-site coverage.
+- **Exhaustive callers & refactor impact:** For 100% call-site completeness without comment/string false positives, run `grasp callers <SYMBOL> [root]` (instant, zero model calls, grouped by package with enclosing functions) or attach `--callers <SYMBOL>` to a semantic search. Refactor/impact queries that name literal identifiers automatically trigger an exhaustive caller sweep.
 - **Effective (behavioral, lifecycle, cross-cutting):**
   - `"Where are retries and timeouts handled for upstream API calls?"`
   - `"How does the checkout service validate payment payloads and record idempotency keys?"`

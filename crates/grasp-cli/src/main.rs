@@ -228,6 +228,10 @@ struct Cli {
     #[arg(long)]
     no_locations: bool,
 
+    /// Run a 100%-exhaustive AST/comment-filtered caller sweep for SYMBOL and attach it to results (repeatable)
+    #[arg(long = "callers", value_name = "SYMBOL")]
+    callers: Vec<String>,
+
     #[command(flatten)]
     policy: PolicyArgs,
 }
@@ -327,6 +331,20 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+    /// Find 100% of non-comment code definitions, imports, and call sites for a symbol (0 model calls)
+    Callers {
+        /// Exact symbol identifier to trace (e.g. `verifyTurnstile`, `receive_fd`)
+        symbol: String,
+        /// Target repository directory (defaults to current working directory)
+        root: Option<PathBuf>,
+        /// Maximum call sites to print (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_sites: usize,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Install the embedded grasp agent skill (Devin, Claude Code, Codex)
     Skill {
@@ -511,6 +529,26 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
             },
+            Commands::Callers {
+                symbol,
+                root,
+                max_sites,
+                format,
+                policy,
+            } => {
+                let root = root.unwrap_or_else(|| PathBuf::from("."));
+                let fs_policy = policy.into_policy()?;
+                let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
+                    .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
+                let sweep = grasp_core::callers::find_callers(&repo, &symbol, max_sites);
+                match format {
+                    OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sweep)?),
+                    OutputFormat::Text => {
+                        print!("{}", grasp_core::callers::render_caller_sweep_text(&sweep))
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
             Commands::Skill {
                 agents,
                 global,
@@ -703,6 +741,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
             root,
             query,
             policy,
+            callers: cli.callers,
         },
         evaluator,
         search_cancelled,

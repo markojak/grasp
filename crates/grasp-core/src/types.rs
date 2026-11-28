@@ -147,6 +147,10 @@ pub struct RetrievalResult {
     pub additional_lead_symbols: std::collections::BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted_candidates: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lexical_match_files: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caller_sweeps: Vec<crate::callers::CallerSweep>,
     pub repository_context: RepositoryContext,
     pub issues: Vec<IssueCount>,
     pub warnings: Vec<IssueCount>,

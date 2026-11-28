@@ -41,3 +41,31 @@ Chronological technical log of every hill-climb round (`HC0`, `HC1`, …): exact
    - Literal-identifier preview anchoring & definition closure (always center preview windows on exact query identifiers and follow called symbols to definitions).
    - Fast zero-OOM local scan (`< 1.5s` on 97k-file Linux, skip Pass-1 SHA-256/secret-regex on non-code & oversized files, raise `MAX_ENTRIES` to `500_000`, follow `AGENTS.md` symlinks).
    - Native C/H Tree-sitter parsing, line-numbered excerpts, and honest lexical coverage reporting (never silent 0-file dead end when literal matches exist).
+
+---
+
+## HC1 — Exhaustive AST-Filtered Caller Engine (100% Call Sites), Linux-Scale Zero-OOM Scan, Native C Tree-sitter, and Literal-Identifier Anchoring
+
+### Code Changes
+- **New `crates/grasp-core/src/callers.rs` + `grasp callers <SYMBOL>` + `--callers <SYMBOL>` + auto refactor-intent sweep (`crates/grasp-cli/src/main.rs`, `retrieve.rs`, `types.rs`, `render.rs`):**
+  - Parallel rayon sweep across 100% of eligible code files using `read_scan_text` with language-aware comment & string-literal stripping (`//`, `/* */`, `"..."`, `'...'`, `` `...` ``, Python `#`/`"""`, Rust lifetime-safe `'a`), whole-word boundary matching, site classification (`definition`, `declaration`, `export`, `call`, `import`, `reference`), enclosing Tree-sitter declaration names, and per-package count summaries.
+  - Automatic sweep triggered whenever a natural-language query expresses caller/refactor/impact intent and names literal code identifiers; guarantees defining files enter candidate selection.
+- **Linux-Scale Zero-OOM Filesystem & Pass-1 Scanner (`crates/grasp-core/src/fs.rs`, `hybrid.rs`):**
+  - Raised `MAX_ENTRIES` from `100_000 → 500_000` (`linux` 96,578 files now completes cleanly with exit code `0`, zero `resource_limit`).
+  - Allowed `lookup_instruction_file` to safely follow in-repository symlinks (`AGENTS.md -> README` in `linux`, `AGENTS.md -> .agents/AGENTS.md` in `monorepo`).
+  - Added `RepoFilesystem::read_scan_text(rel, max_bytes)` skipping SHA-256 hashing, LRU locking, and secret-regex scanning during Pass 1 / caller sweeps / reverse-importer scans; skipped non-code/config/docs blobs in Pass 1 unless requested -> eliminates `monorepo` unfiltered OOM (`exit 137 → 17.0s, exit 0`) and accelerates `linux` local scan.
+- **Native Tree-sitter C Grammar (`Cargo.toml`, `crates/grasp-core/Cargo.toml`, `crates/grasp-core/src/syntax/c_lang.rs`, `syntax/mod.rs`):**
+  - Added `tree-sitter-c = "0.23.4"` behind optional `lang-c` feature (enabled in `default`), parsing `.c`/`.h` functions, structs, enums, typedefs, preprocessor macros, and kernel `EXPORT_SYMBOL*`/`DEFINE_*` declarations while tolerating isolated GCC macro errors.
+- **Literal-Identifier Preview Anchoring & Definition Guarantee (`syntax/mod.rs`, `hybrid.rs`, `retrieve.rs`):**
+  - Anchors Stage-1 preview windows directly around exact literal query identifiers inside large or text-fallback files (fixing `kernel/seccomp.c` showing lines 1–52 license headers instead of lines 1128/1724!).
+  - Boosts literal-identifier definitions (`× 2.8`) in Pass 1 and prevents silent 0-file drop when exact identifiers matched.
+- **Line-Numbered Excerpts & Lexical Coverage Reporting (`render.rs`, `SKILL.md`):**
+  - Every verbatim source line now carries its exact line number (` 1138 | ...`) with accurate jumps across inline omission markers.
+  - Header reports exact `lexical_match_files` alongside returned top-K count.
+
+### Quantitative Verification
+- **Caller / Refactor Completeness (`evals/autoresearch/caller_eval.py`, 12 symbols across `america`, `monorepo`, `linux`):**
+  - `grasp callers <SYMBOL>`: **`100.0%` micro call-site recall (`392/392`), `100.0%` macro, `100.0%` file recall (`108/108`), `100.0%` precision (`0` FP)** in `118–126 ms` (`america`), `285–295 ms` (`monorepo`), `1.21–1.22 s` (`linux` 71,796 code files).
+  - Natural-language `grasp "<query>"` (auto-caller mode): **`100.0%` (`392/392`), `0` FP** (up from `HC0`'s `15.6%`).
+- **Linux `seccomp` ADDFD + `receive_fd` (0 files in `HC0`):** now finds `kernel/seccomp.c` (`seccomp_handle_addfd@1128-1160`), `fs/file.c` (`receive_fd@1539-1560`), `include/linux/file.h`, symlinked `AGENTS.md`, and 100% of all 31 call sites in one command.
+- **Tests & CI gates:** `cargo test --workspace` (38/38), `--no-default-features` (35/35), `cargo clippy -- -D warnings` (0 warnings), `diff -u` SKILL.md parity clean, hygiene grep clean.

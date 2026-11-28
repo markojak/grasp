@@ -62,6 +62,8 @@ pub struct SearchOptions {
     pub root: std::path::PathBuf,
     pub query: String,
     pub policy: FilesystemPolicy,
+    /// Optional explicit symbols for 100%-exhaustive AST/comment-filtered caller sweeps.
+    pub callers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +357,8 @@ where
     evaluator.set_phase(PHASE_DISCOVERING);
     let mut bm25_fallback_seeds: Vec<(String, String)> = Vec::new();
     let mut promoted_orchestrators: HashSet<String> = HashSet::new();
+    let mut lexical_match_files = 0usize;
+    let mut caller_sweeps: Vec<crate::callers::CallerSweep> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -363,6 +367,35 @@ where
                 HYBRID_FILE_SEEDS,
                 HYBRID_CONCEPTUAL_DIRS,
             );
+            lexical_match_files = plan.lexical_match_files;
+            // Run 100%-exhaustive AST/comment-filtered caller sweeps when `--callers <SYM>` is
+            // passed OR when the query explicitly asks for callers/references/impact of literal
+            // identifiers (0 model calls, <300 ms even on 97k-file repos).
+            let mut sweep_syms: Vec<String> = options.callers.clone();
+            if sweep_syms.is_empty() && crate::callers::query_asks_exhaustive_callers(&options.query)
+            {
+                sweep_syms = crate::callers::extract_literal_identifiers(&options.query)
+                    .into_iter()
+                    .take(3)
+                    .collect();
+            }
+            if !sweep_syms.is_empty() {
+                let code_paths: Vec<String> = plan
+                    .all_eligible_paths
+                    .iter()
+                    .filter(|p| classify_file(p, None) == FileType::Code)
+                    .cloned()
+                    .collect();
+                let scanned_n = code_paths.len();
+                for sym in sweep_syms {
+                    let sw = crate::callers::find_callers_in_paths(
+                        &repo, &code_paths, scanned_n, &sym, 0,
+                    );
+                    if sw.total_sites > 0 {
+                        caller_sweeps.push(sw);
+                    }
+                }
+            }
             let mut lexical_scores: HashMap<String, f64> = HashMap::new();
             let mut scored_file_paths: HashSet<String> = HashSet::new();
 
@@ -837,6 +870,29 @@ where
                 }
                 topic_promoted.sort();
                 topic_promoted.dedup();
+                if !caller_sweeps.is_empty() {
+                    // Guarantee that every defining file discovered by an exhaustive caller sweep
+                    // enters `candidates` (so literal-symbol definitions are never missed!).
+                    for sw in &caller_sweeps {
+                        for def in sw.definitions.iter().take(4) {
+                            if !candidates.contains_key(&def.path)
+                                && let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&def.path, true)
+                            {
+                                let preview = build_nav_file_preview(&snap, &options.query);
+                                previews.insert(def.path.clone(), preview);
+                                candidates.insert(
+                                    def.path.clone(),
+                                    Candidate {
+                                        path: def.path.clone(),
+                                        content_hash: snap.content_hash,
+                                        score: 0.94,
+                                        lexical_score: 2.0,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 for imp in topic_promoted.into_iter().take(5) {
                     if let SnapshotOutcome::Ok(snap) = repo.read_snapshot(&imp, true) {
                         let preview = build_nav_file_preview(&snap, &options.query);
@@ -1186,6 +1242,26 @@ where
         };
         c.score + adj
     };
+    // If Stage 1 admitted zero files even though literal code identifiers from the query
+    // matched files in the repo, surface up to 5 top lexical seeds rather than returning an
+    // opaque empty result (keeps behavior transparent without pretending high confidence).
+    if candidates.is_empty()
+        && !bm25_fallback_seeds.is_empty()
+        && !crate::callers::extract_literal_identifiers(&options.query).is_empty()
+    {
+        for (p, h) in bm25_fallback_seeds.iter().take(5) {
+            candidates.insert(
+                p.clone(),
+                Candidate {
+                    path: p.clone(),
+                    content_hash: h.clone(),
+                    score: thresholds.admit,
+                    lexical_score: 1.0,
+                },
+            );
+        }
+    }
+
     let mut ordered: Vec<Candidate> = candidates.values().cloned().collect();
     ordered.sort_by(|a, b| {
         pre_rank_score(b)
@@ -2507,6 +2583,8 @@ where
         additional_leads,
         additional_lead_symbols,
         omitted_candidates,
+        lexical_match_files,
+        caller_sweeps,
         repository_context: repo_ctx,
         issues: issue_list,
         warnings: metrics.cache_issues,

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_ENTRIES: usize = 100_000;
+pub const MAX_ENTRIES: usize = 500_000;
 const MAX_REUSABLE_BYTES: usize = 32 * 1024 * 1024;
 const RECENT_CHANGE_MARGIN_NS: i128 = 3_000_000_000;
 
@@ -483,16 +483,25 @@ impl RepoFilesystem {
     /// Check whether an instruction file (such as `AGENTS.md`) exists under the root and is
     /// not excluded by `.gitignore` or hidden/protected rules, explicitly ignoring `--only` and
     /// `--exclude-types` filters so `--only code` never hides repository rules.
+    /// Safely follows in-repository symlinks (e.g. `AGENTS.md -> .agents/AGENTS.md` or `README`).
     pub fn lookup_instruction_file(&self, rel: &str) -> Result<bool, &'static str> {
         let Some((abs, norm)) = self.resolve_rel(rel) else {
             return Ok(false);
         };
-        let meta = match fs::symlink_metadata(&abs) {
+        let sym_meta = match fs::symlink_metadata(&abs) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(_) => return Err("unreadable"),
         };
-        if !meta.is_file() {
+        let is_valid_file = if sym_meta.file_type().is_symlink() {
+            match fs::canonicalize(&abs) {
+                Ok(target) => target.starts_with(&self.root) && target.is_file(),
+                Err(_) => false,
+            }
+        } else {
+            sym_meta.is_file()
+        };
+        if !is_valid_file {
             return Ok(false);
         }
         let parent = abs.parent().unwrap_or(&self.root);
@@ -507,6 +516,31 @@ impl RepoFilesystem {
         }
         let _ = norm;
         Ok(true)
+    }
+
+    /// Lightweight Pass-1 / caller-sweep file reader that skips SHA-256 hashing, LRU caching,
+    /// and secret-scanning overhead (reserved for candidates actually sent to the model).
+    /// Caps reads at `max_bytes` so giant data/JSON blobs never cause memory spikes.
+    pub fn read_scan_text(&self, rel: &str, max_bytes: usize) -> Option<String> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (abs, _) = self.resolve_rel(rel)?;
+        let meta = fs::symlink_metadata(&abs).ok()?;
+        if !meta.is_file() || meta.len() > max_bytes as u64 {
+            return None;
+        }
+        let mut file = File::open(&abs).ok()?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        file.by_ref()
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > max_bytes || buf.contains(&0) {
+            return None;
+        }
+        let text = String::from_utf8(buf).ok()?;
+        Some(text.replace("\r\n", "\n"))
     }
 
     pub fn lookup_eligible_file(&self, rel: &str) -> Result<bool, &'static str> {

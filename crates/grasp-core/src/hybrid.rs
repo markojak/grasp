@@ -23,6 +23,7 @@ pub struct HybridSeed {
 #[derive(Debug, Clone)]
 pub struct HybridPlan {
     pub total_files: usize,
+    pub lexical_match_files: usize,
     pub file_seeds: Vec<HybridSeed>,
     pub conceptual_dirs: Vec<String>,
     pub all_eligible_paths: HashSet<String>,
@@ -142,38 +143,86 @@ pub fn build_hybrid_plan(
         seeds.sort_by(|a, b| a.snapshot.path.cmp(&b.snapshot.path));
         return HybridPlan {
             total_files,
+            lexical_match_files: seeds.len(),
             file_seeds: seeds,
             conceptual_dirs: Vec::new(),
             all_eligible_paths,
         };
     }
 
-    // Pass 1 (parallel): compute lightweight per-term frequency + path hits without retaining
-    // full file contents in RAM across the entire repository.
+    // Pass 1 (parallel): ultra-fast zero-OOM lexical scan using `read_scan_text` (no SHA-256,
+    // no secret regex, capped at 512 KiB). Automatically skips large Data/Logs/Unknown blobs
+    // unless the query explicitly asks about data/logs/locales so giant 1+ GiB repos never OOM.
     struct DocStats {
         path: String,
         doc_len: usize,
         path_hits: Vec<usize>,
         body_tfs: Vec<usize>,
+        literal_hits: usize,
+        defines_literal: bool,
     }
 
-    let docs: Vec<DocStats> = if terms.is_empty() {
+    let q_low_p1 = query.to_ascii_lowercase();
+    let asks_data_or_logs = q_low_p1.contains("locale")
+        || q_low_p1.contains("translation")
+        || q_low_p1.contains("dataset")
+        || q_low_p1.contains("fixture")
+        || q_low_p1.contains("json")
+        || q_low_p1.contains("log");
+    let literal_ids = crate::callers::extract_literal_identifiers(query);
+
+    let docs: Vec<DocStats> = if terms.is_empty() && literal_ids.is_empty() {
         Vec::new()
     } else {
         paths
             .par_iter()
             .filter_map(|p| {
-                let SnapshotOutcome::Ok(snap) = repo.read_snapshot(p, true) else {
-                    return None;
-                };
-                if snap.source.len() > 1_000_000 {
+                let ft = classify_file(p, None);
+                if !asks_data_or_logs
+                    && !matches!(ft, FileType::Code | FileType::Config | FileType::Docs)
+                {
                     return None;
                 }
-                let path_lower = snap.path.to_lowercase();
-                let body_lower = snap.source.to_lowercase();
+                let text = repo.read_scan_text(p, 512_000)?;
+                let path_lower = p.to_lowercase();
+                let mut literal_hits = 0usize;
+                let mut defines_literal = false;
+                for lit in &literal_ids {
+                    if text.contains(lit.as_str()) {
+                        literal_hits += 1;
+                        if text.contains(&format!("function {lit}("))
+                            || text.contains(&format!("function {lit}<"))
+                            || text.contains(&format!("const {lit} ="))
+                            || text.contains(&format!("const {lit}:"))
+                            || text.contains(&format!("fn {lit}("))
+                            || text.contains(&format!("fn {lit}<"))
+                            || text.contains(&format!("def {lit}("))
+                            || text.contains(&format!("class {lit} "))
+                            || text.contains(&format!("struct {lit} "))
+                            || text.contains(&format!("interface {lit} "))
+                            || text.contains(&format!("type {lit} ="))
+                            || text.contains(&format!("#define {lit}"))
+                            || ((p.ends_with(".c") || p.ends_with(".h"))
+                                && text.contains(&format!("{lit}("))
+                                && text.lines().any(|l| {
+                                    let t = l.trim();
+                                    !t.starts_with("//")
+                                        && !t.starts_with('*')
+                                        && t.contains(&format!("{lit}("))
+                                        && !t.contains("return ")
+                                        && !t.starts_with("if")
+                                        && !t.contains('=')
+                                        && !t.ends_with(';')
+                                }))
+                        {
+                            defines_literal = true;
+                        }
+                    }
+                }
+                let body_lower = text.to_lowercase();
                 let mut path_hits = vec![0usize; terms.len()];
                 let mut body_tfs = vec![0usize; terms.len()];
-                let mut any_hit = false;
+                let mut any_hit = literal_hits > 0;
                 for (i, qt) in terms.iter().enumerate() {
                     if path_lower.contains(&qt.term) {
                         path_hits[i] = 1;
@@ -188,16 +237,19 @@ pub fn build_hybrid_plan(
                 if !any_hit {
                     return None;
                 }
-                let doc_len = snap.source.len().max(1);
+                let doc_len = text.len().max(1);
                 Some(DocStats {
-                    path: snap.path,
+                    path: p.clone(),
                     doc_len,
                     path_hits,
                     body_tfs,
+                    literal_hits,
+                    defines_literal,
                 })
             })
             .collect()
     };
+    let lexical_match_files = docs.len();
 
     let n_docs = total_files.max(1) as f64;
     let avg_dl = if docs.is_empty() {
@@ -244,10 +296,18 @@ pub fn build_hybrid_plan(
                     bm25 += terms[i].weight * idf[i] * 2.2;
                 }
             }
-            // Reward files covering multiple distinct query concepts (crucial for multi-clause queries!).
+            // Reward files covering multiple distinct query concepts and guarantee exact
+            // literal-identifier definitions rank right at the top of Stage-1 seeds.
             let coverage_bonus = 1.0 + 0.22 * (distinct_terms.saturating_sub(1) as f64);
+            let lit_mult = if doc.defines_literal {
+                2.8
+            } else if doc.literal_hits > 0 {
+                1.0 + 0.55 * (doc.literal_hits as f64)
+            } else {
+                1.0
+            };
             let role_factor = path_prior_factor(&doc.path, query);
-            (bm25 * coverage_bonus * role_factor, doc.path)
+            ((bm25.max(1.0) * coverage_bonus * lit_mult) * role_factor, doc.path)
         })
         .collect();
 
@@ -511,6 +571,7 @@ pub fn build_hybrid_plan(
 
     HybridPlan {
         total_files,
+        lexical_match_files,
         file_seeds,
         conceptual_dirs,
         all_eligible_paths,
@@ -795,14 +856,9 @@ pub fn find_reverse_importers(
     let mut hits: Vec<(f64, String)> = candidates
         .par_iter()
         .filter_map(|p| {
-            let SnapshotOutcome::Ok(snap) = repo.read_snapshot(p, true) else {
-                return None;
-            };
-            if snap.source.len() > 512_000 {
-                return None;
-            }
+            let source = repo.read_scan_text(p, 512_000)?;
             // Fast pre-check: file must mention a target stem or target package name.
-            let lower = snap.source.to_ascii_lowercase();
+            let lower = source.to_ascii_lowercase();
             let same_pkg = target_pkgs.contains(&package_prefix(p));
             let mentions_target = same_pkg
                 || target_stems.iter().any(|stem| lower.contains(stem))
@@ -812,7 +868,7 @@ pub fn find_reverse_importers(
             if !mentions_target {
                 return None;
             }
-            let imports = resolve_local_imports(p, &snap.source, eligible_paths);
+            let imports = resolve_local_imports(p, &source, eligible_paths);
             let matched_targets = imports.iter().filter(|imp| target_paths.contains(*imp)).count();
             // Also count workspace barrel imports like `from "@scope/feat"` when target lives in `packages/feat`.
             let barrel_match = !same_pkg
@@ -961,22 +1017,20 @@ pub fn find_discovered_symbol_peers(
     let matches_per_file: Vec<(String, Vec<usize>, usize)> = candidates
         .par_iter()
         .filter_map(|p| {
-            let SnapshotOutcome::Ok(snap) = repo.read_snapshot(p, true) else {
-                return None;
-            };
-            if snap.source.len() > 256_000 || is_small_barrel(p, snap.source.len()) {
+            let source = repo.read_scan_text(p, 256_000)?;
+            if is_small_barrel(p, source.len()) {
                 return None;
             }
             let mut matched_ids = Vec::new();
             for (idx, (ident, _)) in top_idents.iter().enumerate() {
-                if snap.source.contains(ident.as_str()) {
+                if source.contains(ident.as_str()) {
                     matched_ids.push(idx);
                 }
             }
             if matched_ids.is_empty() {
                 return None;
             }
-            let low = snap.source.to_ascii_lowercase();
+            let low = source.to_ascii_lowercase();
             let q_hits = terms
                 .iter()
                 .filter(|qt| qt.term.len() >= 4 && low.contains(&qt.term))
