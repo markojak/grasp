@@ -34,10 +34,11 @@ use tokio::task::JoinSet;
 
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
-// Cap Stage-1 navigation batches at 5 items with 1,850-byte previews: larger batches (9-10)
-// dilute 12B attention scores on individual files, whereas 5 items keeps >0.92 recall at ~2x speed.
-const MAX_NAV_BATCH_ITEMS: usize = 5;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 1_850;
+// Cap Stage-1 navigation batches at 4 items with 2,400-byte previews: keeps 12B attention
+// sharp on every file (preventing score collapse on compact manifests/configs) while compact
+// JSON payloads still cut Stage-1 tokens ~30% vs verbose schemas.
+const MAX_NAV_BATCH_ITEMS: usize = 4;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 2_400;
 const DIR_CONTENT_BUDGET_BYTES: usize = 1_800;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
@@ -48,13 +49,13 @@ const HYBRID_REV_CALLER_CAP: usize = 6;
 const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
 const HYBRID_PKG_SIBLING_CAP: usize = 6;
 const MAX_ASSESS_FILES: usize = 12;
-const MAX_DEEP_SELECT_FILES: usize = 7;
+const MAX_DEEP_SELECT_FILES: usize = 8;
 const MAX_FOLLOWUP_FILES: usize = 1;
 const MAX_PRE_RANK_CANDIDATES: usize = 20;
-const MAX_RETURNED_FILES: usize = 13;
+const MAX_RETURNED_FILES: usize = 15;
 const ASSESS_BATCH_SIZE: usize = 12;
-const MAX_FILES_PRIMARY_PKG: usize = 5;
-const MAX_FILES_SECONDARY_PKG: usize = 3;
+const MAX_FILES_PRIMARY_PKG: usize = 7;
+const MAX_FILES_SECONDARY_PKG: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -1463,7 +1464,9 @@ where
                     MAX_FILES_SECONDARY_PKG
                 };
                 let cnt = pkg_counts.entry(pkg).or_insert(0);
-                if *cnt < cap {
+                // Never evict a high-confidence (`>= 0.88`) primary-package file behind weak
+                // peripheral files purely to satisfy the diversity cap.
+                if *cnt < cap || c.score >= 0.88 {
                     *cnt += 1;
                     primary.push(c);
                 } else {
@@ -1608,11 +1611,7 @@ where
                     )]);
                 }
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank < 3 && snap.source.len() > 14_000 {
-                        2
-                    } else {
-                        1
-                    })
+                    Some(if rank < 4 { 3 } else { 2 })
                 } else {
                     None
                 };

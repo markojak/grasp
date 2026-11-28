@@ -1229,10 +1229,18 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
         || lower.contains(".test-support.")
         || lower.contains("test-support.")
         || lower.contains("test_support")
-        || lower.contains("test-utils"))
+        || lower.contains("test-utils")
+        || lower.contains(".stories.")
+        || lower.ends_with("vitest.config.ts")
+        || lower.ends_with("vitest.config.mts")
+        || lower.ends_with("jest.config.ts"))
         && !asks_about_tests
     {
-        factor *= 0.65;
+        factor *= if lower.contains(".stories.") || lower.contains("vitest.config") {
+            0.35
+        } else {
+            0.65
+        };
     }
 
     let asks_about_local_scripts =
