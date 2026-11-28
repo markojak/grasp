@@ -43,6 +43,9 @@ pub struct CallerSweep {
     /// Exact count of comment-only mentions filtered out.
     #[serde(default)]
     pub comment_mentions_filtered: usize,
+    /// Sample/full comment-only mentions (surfaced when `--comments` is passed on `impact`/`callers`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_sites: Vec<CallSite>,
     pub by_package: BTreeMap<String, usize>,
     pub truncated: bool,
 }
@@ -123,6 +126,7 @@ pub fn find_callers_in_paths(
             sites: Vec::new(),
             string_sites: Vec::new(),
             comment_mentions_filtered: 0,
+            comment_sites: Vec::new(),
             by_package: BTreeMap::new(),
             truncated: false,
         };
@@ -134,6 +138,7 @@ pub fn find_callers_in_paths(
         path: String,
         code_sites: Vec<CallSite>,
         string_sites: Vec<CallSite>,
+        comment_sites: Vec<CallSite>,
         comment_count: usize,
     }
     let per_file: Vec<FileHits> = code_paths
@@ -171,6 +176,7 @@ pub fn find_callers_in_paths(
             let no_comments = strip_comments_only(&text, is_hash_comment);
             let mut matched_code_lines: Vec<usize> = Vec::new();
             let mut matched_string_lines: Vec<usize> = Vec::new();
+            let mut matched_comment_lines: Vec<usize> = Vec::new();
             let mut comment_count = 0usize;
 
             let raw_lines: Vec<&str> = text.split('\n').collect();
@@ -194,6 +200,9 @@ pub fn find_callers_in_paths(
                         matched_string_lines.push(idx + 1);
                     } else {
                         comment_count += 1;
+                        if matched_comment_lines.len() < 16 {
+                            matched_comment_lines.push(idx + 1);
+                        }
                     }
                 }
             }
@@ -251,10 +260,15 @@ pub fn find_callers_in_paths(
                 .into_iter()
                 .map(|l| make_site(l, Some("string")))
                 .collect();
+            let comment_sites = matched_comment_lines
+                .into_iter()
+                .map(|l| make_site(l, Some("comment")))
+                .collect();
             Some(FileHits {
                 path: rel.clone(),
                 code_sites,
                 string_sites,
+                comment_sites,
                 comment_count,
             })
         })
@@ -262,6 +276,7 @@ pub fn find_callers_in_paths(
 
     let mut all_sites: Vec<CallSite> = Vec::new();
     let mut string_sites: Vec<CallSite> = Vec::new();
+    let mut comment_sites: Vec<CallSite> = Vec::new();
     let mut definitions: Vec<CallSite> = Vec::new();
     let mut by_package: BTreeMap<String, usize> = BTreeMap::new();
     let mut matched_files: HashSet<String> = HashSet::new();
@@ -280,6 +295,7 @@ pub fn find_callers_in_paths(
             all_sites.push(s);
         }
         string_sites.extend(fh.string_sites);
+        comment_sites.extend(fh.comment_sites);
     }
 
     // Deterministic ordering: definitions first in `definitions`, and within `all_sites`
@@ -312,6 +328,8 @@ pub fn find_callers_in_paths(
     definitions.sort_by(|a, b| def_rank(a).cmp(&def_rank(b)));
     all_sites.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
     string_sites.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
+    comment_sites.sort_by(|a, b| site_rank(a).cmp(&site_rank(b)));
+    comment_sites.truncate(64);
 
     let total_sites = all_sites.len();
     let truncated = max_sites > 0 && all_sites.len() > max_sites;
@@ -329,6 +347,7 @@ pub fn find_callers_in_paths(
         sites: all_sites,
         string_sites,
         comment_mentions_filtered,
+        comment_sites,
         by_package,
         truncated,
     }
@@ -1687,6 +1706,16 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
                 "  {}:{}{} (string): {}",
                 s.path, s.line, enc, s.snippet
             ));
+        }
+    }
+    if !impact.sweep.comment_sites.is_empty() && impact.sweep.comment_sites.len() <= 5 {
+        lines.push(String::new());
+        lines.push(format!(
+            "Comment mentions ({} filtered from code sites):",
+            impact.sweep.comment_mentions_filtered
+        ));
+        for s in &impact.sweep.comment_sites {
+            lines.push(format!("  {}:{} (comment): {}", s.path, s.line, s.snippet));
         }
     }
     for (lvl, list) in [(2usize, &impact.transitive_callers), (3usize, &impact.depth3_callers)] {

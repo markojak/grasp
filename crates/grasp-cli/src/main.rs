@@ -349,15 +349,18 @@ enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Find 100% of non-comment code definitions, imports, and call sites for a symbol (0 model calls)
+    /// Find 100% of non-comment code definitions, imports, and call sites for one or more comma-separated symbols (0 model calls)
     Callers {
-        /// Exact symbol identifier to trace (e.g. `verifyTurnstile`, `receive_fd`)
+        /// Symbol identifier(s) to trace, comma-separated (e.g. `verifyTurnstile` or `passportPilotOff,passportPilotGate`)
         symbol: String,
         /// Target repository directory (defaults to current working directory)
         root: Option<PathBuf>,
-        /// Maximum call sites to print (0 = unlimited)
+        /// Maximum call sites to print per symbol (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_sites: usize,
+        /// Also include comment-only mentions in output
+        #[arg(long)]
+        comments: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
@@ -611,6 +614,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 symbol,
                 root,
                 max_sites,
+                comments,
                 format,
                 policy,
             } => {
@@ -656,6 +660,30 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         let mut buf = String::new();
                         for sw in &sweeps {
                             buf.push_str(&grasp_core::callers::render_caller_sweep_grep(sw));
+                            if comments {
+                                for c in &sw.comment_sites {
+                                    buf.push_str(&format!(
+                                        "{}:{}: (comment): {}\n",
+                                        c.path, c.line, c.snippet
+                                    ));
+                                }
+                            }
+                            if sw.total_sites == 0 && sw.string_sites.is_empty() {
+                                let sugg = grasp_core::callers::suggest_similar_symbols(
+                                    &repo,
+                                    &code_paths,
+                                    &sw.symbol,
+                                    sw,
+                                );
+                                if !sugg.is_empty() {
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "grasp: 0 matches for `{}`. Did you mean: {}?",
+                                        sw.symbol,
+                                        sugg.join(", ")
+                                    );
+                                }
+                            }
                         }
                         buf
                     }
@@ -666,6 +694,18 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                                 buf.push('\n');
                             }
                             buf.push_str(&grasp_core::callers::render_caller_sweep_text(sw));
+                            if comments && !sw.comment_sites.is_empty() {
+                                buf.push_str(&format!(
+                                    "Comment mentions ({}):\n",
+                                    sw.comment_sites.len()
+                                ));
+                                for c in &sw.comment_sites {
+                                    buf.push_str(&format!(
+                                        "  {}:{} (comment): {}\n",
+                                        c.path, c.line, c.snippet
+                                    ));
+                                }
+                            }
                             if sw.total_sites == 0 && sw.string_sites.is_empty() {
                                 let sugg = grasp_core::callers::suggest_similar_symbols(
                                     &repo,
@@ -749,6 +789,18 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         let mut buf = String::new();
                         for imp in &impacts {
                             buf.push_str(&grasp_core::callers::render_caller_sweep_grep(&imp.sweep));
+                            if imp.definitions.is_empty()
+                                && imp.sweep.total_sites == 0
+                                && imp.sweep.string_sites.is_empty()
+                                && !imp.did_you_mean.is_empty()
+                            {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "grasp: 0 matches for `{}`. Did you mean: {}?",
+                                    imp.symbol,
+                                    imp.did_you_mean.join(", ")
+                                );
+                            }
                         }
                         if let Some(g) = &extra_grep {
                             buf.push_str(&grasp_core::callers::render_grep_result_compact(g));

@@ -21,9 +21,9 @@ impl BetaCalibrator {
     /// Tier-1 development split (`l2 = 5e-4`), zero holdout leakage.
     pub const fn systemone_default() -> Self {
         Self {
-            a: 0.6883,
-            b: 1.3771,
-            c: -3.5611,
+            a: 0.7295,
+            b: 1.4501,
+            c: -3.7619,
         }
     }
 

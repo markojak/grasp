@@ -832,8 +832,42 @@ impl RepoFilesystem {
             }
         }
 
-        // Walk top-level subtrees in parallel with rayon so 97k-file repos (Linux kernel,
-        // 18k-file monorepo) finish in ~250-400 ms instead of >1.2 s single-threaded BFS.
+        // Expand depth-1 directories one level further so giant top-level trees (`drivers/*`
+        // in Linux, `apps/*` + `packages/*` in monorepos) distribute across ALL CPU cores!
+        let mut work_roots: Vec<(String, String)> = Vec::new();
+        for top in top_dirs {
+            if self.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let listing = self.list_dir(&top);
+            for kind in listing.issues {
+                *issues.entry(kind).or_insert(0) += 1;
+            }
+            for (reason, count) in listing.excluded {
+                *excluded.entry(reason).or_insert(0) += count;
+            }
+            for entry in listing.entries {
+                if seen.fetch_add(1, Ordering::Relaxed) >= MAX_ENTRIES {
+                    limit_hit = true;
+                    break;
+                }
+                if entry.is_dir {
+                    work_roots.push((top.clone(), entry.path));
+                } else {
+                    let g = groups.entry(top.clone()).or_insert((0, 0));
+                    g.0 += 1;
+                    g.1 = g.1.saturating_add(entry.bytes);
+                    files += 1;
+                    bytes = bytes.saturating_add(entry.bytes);
+                    if let Some(p) = paths.as_mut() {
+                        p.push(entry.path);
+                    }
+                }
+            }
+        }
+
+        // Walk all depth-2 subtrees in parallel with rayon so 97k-file repos (Linux kernel,
+        // 18k-file monorepo) utilize every core evenly and match ripgrep walk latency!
         struct SubtreeWalk {
             top: String,
             files: usize,
@@ -844,12 +878,12 @@ impl RepoFilesystem {
             limit_hit: bool,
         }
 
-        let sub_results: Vec<SubtreeWalk> = if !limit_hit && !top_dirs.is_empty() {
-            top_dirs
+        let sub_results: Vec<SubtreeWalk> = if !limit_hit && !work_roots.is_empty() {
+            work_roots
                 .into_par_iter()
-                .map(|top| {
+                .map(|(top, start_dir)| {
                     let mut st = SubtreeWalk {
-                        top: top.clone(),
+                        top,
                         files: 0,
                         bytes: 0,
                         paths: Vec::new(),
@@ -858,7 +892,7 @@ impl RepoFilesystem {
                         limit_hit: false,
                     };
                     let mut q = VecDeque::new();
-                    q.push_back(top);
+                    q.push_back(start_dir);
                     'sub: while let Some(dir) = q.pop_front() {
                         if self.cancelled.load(Ordering::Relaxed) {
                             break;
