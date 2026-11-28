@@ -1391,13 +1391,11 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
     if lower.ends_with("lock.json") || lower.ends_with(".lock") || lower.ends_with(".snap") {
         return 0.10;
     }
-    // Demote auto-generated declaration/typegen blobs and SQL migration dumps unless explicitly asked.
-    let asks_about_migrations = q_lower.contains("migration") || q_lower.contains("sql") || q_lower.contains("drizzle");
+    // Demote auto-generated Cloudflare typegen blobs (`worker-configuration.d.ts`, `cloudflare-env.d.ts`, `*.generated.ts`).
     if lower.ends_with("/worker-configuration.d.ts")
         || lower.ends_with("/cloudflare-env.d.ts")
         || lower.ends_with(".generated.ts")
         || lower.starts_with(".agents/")
-        || (!asks_about_migrations && lower.contains("/migrations/") && lower.ends_with(".sql"))
     {
         return 0.12;
     }

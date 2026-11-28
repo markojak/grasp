@@ -256,8 +256,19 @@ pub fn find_callers_in_paths(
                 .into_iter()
                 .map(|l| make_site(l, None))
                 .collect();
-            let string_sites = matched_string_lines
+            let string_sites: Vec<CallSite> = matched_string_lines
                 .into_iter()
+                .filter(|&l| {
+                    let raw = raw_lines.get(l - 1).copied().unwrap_or("").trim();
+                    let low = raw.to_ascii_lowercase();
+                    // Exclude plain log messages (`console.warn("foo: ...")`) from dynamic contract bindings!
+                    !(low.starts_with("console.")
+                        || low.starts_with("logger.")
+                        || low.starts_with("log.")
+                        || low.contains("console.warn(")
+                        || low.contains("console.error(")
+                        || low.contains("console.log("))
+                })
                 .map(|l| make_site(l, Some("string")))
                 .collect();
             let comment_sites = matched_comment_lines
@@ -403,16 +414,22 @@ pub fn query_asks_exhaustive_callers(query: &str) -> bool {
         || low.contains("what breaks if")
 }
 
-/// Full line-numbered definition block returned by `grasp impact` / `grasp def`.
+/// Full line-numbered definition/declaration block returned by `grasp impact` / `grasp def`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DefinitionExcerpt {
     pub path: String,
+    #[serde(default = "default_def_kind")]
+    pub kind: String,
     pub start_line: usize,
     pub end_line: usize,
     pub full_end_line: usize,
     pub truncated: bool,
     pub symbol: String,
     pub source: String,
+}
+
+fn default_def_kind() -> String {
+    "definition".to_string()
 }
 
 /// Complete instant refactor/impact packet (`0` model calls): full definition body(ies),
@@ -448,6 +465,8 @@ pub struct SymbolImpact {
     pub docs_mentions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub string_binding_tests: Vec<String>,
     pub colocated_tests: Vec<String>,
     pub instruction_files: Vec<String>,
 }
@@ -835,6 +854,23 @@ fn is_generic_local_name(name: &str) -> bool {
             | "delete"
             | "patch"
             | "head"
+            | "template"
+            | "templates"
+            | "render"
+            | "format"
+            | "parse"
+            | "build"
+            | "create"
+            | "update"
+            | "remove"
+            | "handle"
+            | "wrapper"
+            | "logger"
+            | "helper"
+            | "util"
+            | "utils"
+            | "mock"
+            | "fixture"
     )
 }
 
@@ -1549,6 +1585,7 @@ fn find_symbol_impact_with_inventory(
         let body = all_lines[s.saturating_sub(1)..e.min(all_lines.len())].join("\n");
         def_excerpts.push(DefinitionExcerpt {
             path: def.path.clone(),
+            kind: def.kind.clone(),
             start_line: s,
             end_line: e.min(all_lines.len()),
             full_end_line: full_e,
@@ -1558,9 +1595,30 @@ fn find_symbol_impact_with_inventory(
         });
     }
 
-    // Separate tests that DIRECTLY reference `symbol` (code or string) from colocated module tests.
+    // Separate tests referencing `symbol` in code (`direct_tests`), tests binding via string/hook
+    // literals (`string_binding_tests`), and colocated sibling test files (`colocated_tests`).
     let mut direct_test_set: HashSet<String> = HashSet::new();
+    let mut string_test_set: HashSet<String> = HashSet::new();
     let mut colocated_test_set: HashSet<String> = HashSet::new();
+    let is_test_path = |path: &str| -> bool {
+        let low = path.to_ascii_lowercase();
+        low.contains(".test.")
+            || low.contains(".spec.")
+            || low.contains("/__tests__/")
+            || low.ends_with("_test.go")
+            || low.contains("/tests/")
+            || low.contains("/selftests/")
+    };
+    for s in &sweep.sites {
+        if is_test_path(&s.path) {
+            direct_test_set.insert(s.path.clone());
+        }
+    }
+    for s in &sweep.string_sites {
+        if is_test_path(&s.path) && !direct_test_set.contains(&s.path) {
+            string_test_set.insert(s.path.clone());
+        }
+    }
     let affected_files: HashSet<&str> = sweep
         .sites
         .iter()
@@ -1568,15 +1626,7 @@ fn find_symbol_impact_with_inventory(
         .map(|s| s.path.as_str())
         .collect();
     for path in &affected_files {
-        let low = path.to_ascii_lowercase();
-        if low.contains(".test.")
-            || low.contains(".spec.")
-            || low.contains("/__tests__/")
-            || low.ends_with("_test.go")
-            || low.contains("/tests/")
-            || low.contains("/selftests/")
-        {
-            direct_test_set.insert((*path).to_string());
+        if is_test_path(path) {
             continue;
         }
         let p = Path::new(path);
@@ -1608,11 +1658,11 @@ fn find_symbol_impact_with_inventory(
             }
         }
     }
-    // Remove any test already in `direct_test_set` AFTER finishing the loop so `colocated_tests`
-    // is 100% deterministic regardless of HashSet iteration order!
-    colocated_test_set.retain(|t| !direct_test_set.contains(t));
+    colocated_test_set.retain(|t| !direct_test_set.contains(t) && !string_test_set.contains(t));
     let mut direct_tests: Vec<String> = direct_test_set.into_iter().collect();
     direct_tests.sort();
+    let mut string_binding_tests: Vec<String> = string_test_set.into_iter().collect();
+    string_binding_tests.sort();
     let mut colocated_tests: Vec<String> = colocated_test_set.into_iter().collect();
     colocated_tests.sort();
 
@@ -1675,6 +1725,7 @@ fn find_symbol_impact_with_inventory(
         did_you_mean,
         docs_mentions,
         direct_tests,
+        string_binding_tests,
         colocated_tests,
         instruction_files,
     }
@@ -1743,10 +1794,18 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             impact.symbol,
             impact.direct_tests.join(", ")
         ));
-    } else {
+    } else if impact.string_binding_tests.is_empty() {
         lines.push(format!(
             "Tests directly referencing `{}`: none (may still be covered indirectly by route/integration tests).",
             impact.symbol
+        ));
+    }
+    if !impact.string_binding_tests.is_empty() {
+        lines.push(format!(
+            "Tests binding `{}` via hook/string literal ({} file(s)): {}",
+            impact.symbol,
+            impact.string_binding_tests.len(),
+            impact.string_binding_tests.join(", ")
         ));
     }
     if !impact.colocated_tests.is_empty() {
@@ -1783,10 +1842,18 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             .count()
             == 0
     {
-        lines.push(format!(
-            "NOTE: `{}` has 0 call/import sites (possibly unused/dead export).",
-            impact.symbol
-        ));
+        if !impact.reexports.is_empty() {
+            lines.push(format!(
+                "NOTE: `{}` has 0 in-repo call/import sites (re-exported via {}; may be consumed externally).",
+                impact.symbol,
+                impact.reexports.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "NOTE: `{}` has 0 call/import sites (possibly unused/dead export).",
+                impact.symbol
+            ));
+        }
     }
     if !impact.reexports.is_empty() {
         lines.push(format!(
@@ -1863,8 +1930,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         } else {
             String::new()
         };
+        let label = if def.kind == "declaration" {
+            "Declaration"
+        } else {
+            "Definition"
+        };
         lines.push(format!(
-            "Definition \"{}\" lines {}-{}{}:",
+            "{label} \"{}\" lines {}-{}{}:",
             def.path, def.start_line, def.end_line, trunc_hdr
         ));
         lines.push("```".into());
