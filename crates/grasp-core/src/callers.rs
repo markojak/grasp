@@ -2368,15 +2368,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
                 .iter()
                 .filter(|s| s.kind != "definition" && s.kind != "declaration")
                 .count();
-            let dead_note = if non_def_calls == 0 {
+            let dead_note = if non_def_calls == 0 && tr.reachability_note.is_none() {
                 " — 0 external callers (possibly dead code)"
             } else {
                 ""
             };
             let cond_note = if let Some(rn) = &tr.reachability_note {
                 format!(" — {rn}")
-            } else if lvl == 3 && !impact.conditional_wrappers.is_empty() {
-                " — conditional wrapper chain (verify caller options/metadata)".to_string()
             } else {
                 String::new()
             };
