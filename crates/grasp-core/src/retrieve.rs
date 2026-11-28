@@ -15,7 +15,10 @@ use crate::prompts::{
     FilePreview, NavigationItem, NavigationPayload, RelationAnchor,
 };
 use crate::protocol::{estimate_request_tokens, estimate_state_tokens};
-use crate::selection::{select_file, SelectionOutcome, SOURCE_BATCH_LIMIT, WHOLE_FILE_CONTEXT_BYTES};
+use crate::selection::{
+    select_file, select_files_batched, SelectionOutcome, SOURCE_BATCH_LIMIT,
+    WHOLE_FILE_CONTEXT_BYTES,
+};
 use crate::syntax::{build_file_preview, inspect_source, DEFAULT_MAX_UNIT_BYTES};
 use crate::types::{
     FileEvidence, IssueCount, ProgressSnapshot, RepositoryContext, RetrievalResult,
@@ -32,22 +35,22 @@ use tokio::task::JoinSet;
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
 const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 1_250;
-const DIR_CONTENT_BUDGET_BYTES: usize = 1_800;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 950;
+const DIR_CONTENT_BUDGET_BYTES: usize = 1_600;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
-// Hybrid discovery & deep-selection bounds calibrated for fast (<15s) high-precision retrieval.
+// Hybrid discovery & deep-selection bounds calibrated for fast (<10s) high-recall retrieval.
 const HYBRID_FILE_SEEDS: usize = 24;
 const HYBRID_CONCEPTUAL_DIRS: usize = 8;
 const HYBRID_REV_CALLER_CAP: usize = 5;
 const HYBRID_OUTGOING_IMPORT_CAP: usize = 5;
 const HYBRID_PKG_SIBLING_CAP: usize = 4;
-const MAX_ASSESS_FILES: usize = 8;
-const MAX_DEEP_SELECT_FILES: usize = 5;
+const MAX_ASSESS_FILES: usize = 10;
+const MAX_DEEP_SELECT_FILES: usize = 7;
 const MAX_FOLLOWUP_FILES: usize = 1;
 const MAX_PRE_RANK_CANDIDATES: usize = 16;
 const MAX_RETURNED_FILES: usize = 12;
-const ASSESS_BATCH_SIZE: usize = 8;
+const ASSESS_BATCH_SIZE: usize = 10;
 const MAX_FILES_PRIMARY_PKG: usize = 5;
 const MAX_FILES_SECONDARY_PKG: usize = 3;
 
@@ -1228,18 +1231,23 @@ where
     }
 
     // -------------------------------------------------------------------------
-    // Stage 2: Fast Batched Role & Priority Assessment (2 calls for up to 12 files)
-    // Runs BEFORE declaration selection so Stage 3 focuses strictly on top primary files.
+    // Stage 2: Fast Batched Role & Priority Assessment (1 compact call for up to 10 files)
+    // Skipped in Hybrid when all candidates (<= MAX_DEEP_SELECT_FILES) will already undergo
+    // full Stage-3 declaration selection, saving an entire sequential round trip.
     // -------------------------------------------------------------------------
-    evaluator.set_phase(PHASE_ASSESSING);
     let assess_limit = if strategy == RetrievalStrategy::Hybrid {
         ordered.len().min(MAX_ASSESS_FILES)
     } else {
         ordered.len().min(MAX_ASSESS_FILES * 2)
     };
     let mut assessed_map: HashMap<String, (Vec<String>, Option<f64>)> = HashMap::new();
+    let run_stage2 = !stop
+        && !cancelled.load(Ordering::Relaxed)
+        && assess_limit > 0
+        && (strategy != RetrievalStrategy::Hybrid || ordered.len() > MAX_DEEP_SELECT_FILES);
 
-    if !stop && !cancelled.load(Ordering::Relaxed) && assess_limit > 0 {
+    if run_stage2 {
+        evaluator.set_phase(PHASE_ASSESSING);
         type FileAssessment = (String, Vec<String>, Option<f64>);
         type AssessOutput = (Vec<String>, Result<Vec<FileAssessment>, EvalError>);
         type AssessFuture = std::pin::Pin<Box<dyn std::future::Future<Output = AssessOutput> + Send>>;
@@ -1469,7 +1477,7 @@ where
     // Skip low-priority Stage-2-rejected files (< 0.30) once at least 3 high-priority files exist
     // so focused queries don't burn 10+ Stage-3 model calls on peripheral files.
     let best_nav = ordered.first().map(|c| c.score).unwrap_or(0.0);
-    let adaptive_floor = (best_nav - 0.32).max(thresholds.admit + 0.05);
+    let adaptive_floor = (best_nav - 0.22).max(thresholds.admit + 0.14);
     let deep_count = if strategy == RetrievalStrategy::Hybrid {
         let qualified = ordered
             .iter()
@@ -1490,75 +1498,144 @@ where
 
     // -------------------------------------------------------------------------
     // Stage 3 (Concurrent Fan-Out): Declaration Selection on Priority-Ranked Top-K
+    // Compact files (<= 8.5 KB) pack into multi-file KV-cached Stage-3 batches while
+    // larger files run concurrently via single-file `select_file`.
     // -------------------------------------------------------------------------
     evaluator.set_phase(PHASE_SELECTING);
     if !stop && !cancelled.load(Ordering::Relaxed) {
+        type SelectItem = (String, Option<Box<SelectionOutcome>>, Option<&'static str>);
         enum SelectTask {
-            Selected {
-                path: String,
-                outcome: Option<Box<SelectionOutcome>>,
-                issue: Option<&'static str>,
-            },
+            SelectedBatch(Vec<SelectItem>),
         }
 
         let mut pending_tasks: VecDeque<
             std::pin::Pin<Box<dyn std::future::Future<Output = SelectTask> + Send>>,
         > = VecDeque::new();
 
+        let mut compact_queue: Vec<(Candidate, Snapshot, usize)> = Vec::new();
+        let mut standalone_queue: Vec<(usize, Candidate)> = Vec::new();
+
         for (rank, c) in ordered.iter().take(deep_count).enumerate() {
-            if !group_counts.contains_key(&c.path) {
-                let c_clone = c.clone();
-                let query = options.query.clone();
-                let eval = evaluator.clone();
-                let repo_ref = repo.clone();
+            if group_counts.contains_key(&c.path) {
+                continue;
+            }
+            if strategy == RetrievalStrategy::Hybrid
+                && let Some(snap) = repo.is_unchanged(&c.path, &c.content_hash)
+                && snap.source.len() <= 8_500
+                && !snap.source.split('\n').any(|l| l.len() > 4_000)
+            {
+                let insp = inspect_source(&snap.path, &snap.source, DEFAULT_MAX_UNIT_BYTES);
+                let decl_cnt = insp.units.len().max(1);
+                if decl_cnt <= 18 {
+                    compact_queue.push((c.clone(), snap, decl_cnt));
+                    continue;
+                }
+            }
+            standalone_queue.push((rank, c.clone()));
+        }
+
+        let mut cur_batch: Vec<(Candidate, Snapshot)> = Vec::new();
+        let mut cur_bytes = 0usize;
+        let mut cur_decls = 0usize;
+        let flush_batch = |batch: Vec<(Candidate, Snapshot)>,
+                           tasks: &mut VecDeque<
+            std::pin::Pin<Box<dyn std::future::Future<Output = SelectTask> + Send>>,
+        >| {
+            if batch.is_empty() {
+                return;
+            }
+            let query = options.query.clone();
+            let eval = evaluator.clone();
+            let repo_ref = repo.clone();
+            tasks.push_back(Box::pin(async move {
+                let donors: Vec<(String, String)> = batch
+                    .iter()
+                    .map(|(c, _)| (c.path.clone(), c.content_hash.clone()))
+                    .collect();
+                let borrowed: Vec<(&Snapshot, f64)> =
+                    batch.iter().map(|(c, s)| (s, c.score)).collect();
+                let r2 = repo_ref.clone();
+                let outcomes = select_files_batched(&borrowed, &query, &eval, || {
+                    for (p, h) in &donors {
+                        if r2.is_unchanged(p, h).is_none() {
+                            return Err(EvalError::SourceInvalid);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+                let items = batch
+                    .into_iter()
+                    .zip(outcomes)
+                    .map(|((c, _), sel)| (c.path, Some(Box::new(sel)), None))
+                    .collect();
+                SelectTask::SelectedBatch(items)
+            }));
+        };
+        for (c, snap, decl_cnt) in compact_queue {
+            let sz = snap.source.len();
+            // Keep combined raw source <= 11,500 B (~5,400 estimated tokens) so multi-file
+            // Stage-3 batches pack 2-4 compact files cleanly into one KV-cached call.
+            if !cur_batch.is_empty()
+                && (cur_bytes + sz > 11_500 || cur_decls + decl_cnt > 24 || cur_batch.len() >= 4)
+            {
+                flush_batch(std::mem::take(&mut cur_batch), &mut pending_tasks);
+                cur_bytes = 0;
+                cur_decls = 0;
+            }
+            cur_bytes += sz;
+            cur_decls += decl_cnt;
+            cur_batch.push((c, snap));
+        }
+        flush_batch(cur_batch, &mut pending_tasks);
+
+        for (rank, c_clone) in standalone_queue {
+            let query = options.query.clone();
+            let eval = evaluator.clone();
+            let repo_ref = repo.clone();
+            pending_tasks.push_back(Box::pin(async move {
+                let Some(snap) = repo_ref.is_unchanged(&c_clone.path, &c_clone.content_hash)
+                else {
+                    return SelectTask::SelectedBatch(vec![(c_clone.path, None, Some("changed"))]);
+                };
+                if snap.source.len() > 1_000_000 {
+                    return SelectTask::SelectedBatch(vec![(
+                        c_clone.path,
+                        None,
+                        Some("source_inspection_limit"),
+                    )]);
+                }
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank < 2 { 2 } else { 1 })
+                    Some(if rank == 0 && snap.source.len() > 16_000 {
+                        2
+                    } else {
+                        1
+                    })
                 } else {
                     None
                 };
-                pending_tasks.push_back(Box::pin(async move {
-                    let Some(snap) = repo_ref.is_unchanged(&c_clone.path, &c_clone.content_hash)
-                    else {
-                        return SelectTask::Selected {
-                            path: c_clone.path,
-                            outcome: None,
-                            issue: Some("changed"),
-                        };
-                    };
-                    if snap.source.len() > 1_000_000 {
-                        return SelectTask::Selected {
-                            path: c_clone.path,
-                            outcome: None,
-                            issue: Some("source_inspection_limit"),
-                        };
-                    }
-                    let p = c_clone.path.clone();
-                    let h = c_clone.content_hash.clone();
-                    let r2 = repo_ref.clone();
-                    let sel = select_file(
-                        &snap,
-                        &query,
-                        c_clone.score,
-                        &eval,
-                        None,
-                        None,
-                        max_groups,
-                        || {
-                            if r2.is_unchanged(&p, &h).is_some() {
-                                Ok(())
-                            } else {
-                                Err(EvalError::SourceInvalid)
-                            }
-                        },
-                    )
-                    .await;
-                    SelectTask::Selected {
-                        path: c_clone.path,
-                        outcome: Some(Box::new(sel)),
-                        issue: None,
-                    }
-                }));
-            }
+                let p = c_clone.path.clone();
+                let h = c_clone.content_hash.clone();
+                let r2 = repo_ref.clone();
+                let sel = select_file(
+                    &snap,
+                    &query,
+                    c_clone.score,
+                    &eval,
+                    None,
+                    None,
+                    max_groups,
+                    || {
+                        if r2.is_unchanged(&p, &h).is_some() {
+                            Ok(())
+                        } else {
+                            Err(EvalError::SourceInvalid)
+                        }
+                    },
+                )
+                .await;
+                SelectTask::SelectedBatch(vec![(c_clone.path, Some(Box::new(sel)), None)])
+            }));
         }
 
         let mut join_set = JoinSet::new();
@@ -1572,59 +1649,56 @@ where
             let Some(joined) = join_set.join_next().await else {
                 break;
             };
-            let Ok(SelectTask::Selected {
-                path,
-                outcome,
-                issue,
-            }) = joined
-            else {
+            let Ok(SelectTask::SelectedBatch(batch_items)) = joined else {
                 continue;
             };
-            match (outcome, issue) {
-                (Some(sel), _) => {
-                    for ic in sel.issues {
-                        if ic.kind != "source-invalid" {
-                            record_issue(
-                                &mut issues,
-                                &mut provider_failure,
-                                &mut stop,
-                                &ic.kind,
-                                ic.count,
-                                sel.provider_failure.clone(),
-                            );
+            for (path, outcome, issue) in batch_items {
+                match (outcome, issue) {
+                    (Some(sel), _) => {
+                        for ic in sel.issues {
+                            if ic.kind != "source-invalid" {
+                                record_issue(
+                                    &mut issues,
+                                    &mut provider_failure,
+                                    &mut stop,
+                                    &ic.kind,
+                                    ic.count,
+                                    sel.provider_failure.clone(),
+                                );
+                            }
                         }
-                    }
-                    let mut fe = sel.file;
-                    if let Some((roles, priority)) = assessed_map.get(&path) {
-                        fe.roles = roles.clone();
-                        fe.priority = *priority;
-                        if fe.roles.iter().any(|r| r == "test")
-                            && !fe.selected_presentation_excerpts.is_empty()
-                        {
-                            fe.excerpts = fe.selected_presentation_excerpts.clone();
+                        let mut fe = sel.file;
+                        if let Some((roles, priority)) = assessed_map.get(&path) {
+                            fe.roles = roles.clone();
+                            fe.priority = *priority;
+                            if fe.roles.iter().any(|r| r == "test")
+                                && !fe.selected_presentation_excerpts.is_empty()
+                            {
+                                fe.excerpts = fe.selected_presentation_excerpts.clone();
+                            }
                         }
+                        group_counts.insert(path.clone(), sel.groups);
+                        files.insert(path, fe);
                     }
-                    group_counts.insert(path.clone(), sel.groups);
-                    files.insert(path, fe);
-                }
-                (None, Some(kind)) => {
-                    if kind == "changed" {
-                        mark_omitted(&mut files, &path);
+                    (None, Some(kind)) => {
+                        if kind == "changed" {
+                            mark_omitted(&mut files, &path);
+                        }
+                        record_issue(&mut issues, &mut provider_failure, &mut stop, kind, 1, None);
                     }
-                    record_issue(&mut issues, &mut provider_failure, &mut stop, kind, 1, None);
+                    (None, None) => {}
                 }
-                (None, None) => {}
             }
         }
     }
 
     // -------------------------------------------------------------------------
     // Stage 4: Contextual follow-up pass on top-K files with deterministic donors
-    // (Skip in Hybrid when >= 4 files already produced strong verbatim excerpts,
+    // (Skip in Hybrid when >= 2 files already produced strong verbatim excerpts,
     // avoiding serial tail latency on already well-covered queries.)
     // -------------------------------------------------------------------------
     let strong_stage3_files = files.values().filter(|f| !f.excerpts.is_empty()).count();
-    let skip_followup = strategy == RetrievalStrategy::Hybrid && strong_stage3_files >= 4;
+    let skip_followup = strategy == RetrievalStrategy::Hybrid && strong_stage3_files >= 2;
     if !stop && !skip_followup && !cancelled.load(Ordering::Relaxed) && deep_count > 1 {
         let mut donor_paths: Vec<String> = group_counts.keys().cloned().collect();
         donor_paths.sort_by(|a, b| {

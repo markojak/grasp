@@ -2,7 +2,10 @@ use crate::client::{EvalError, EvalMeta, Evaluator};
 use crate::config::PromptMode;
 use crate::fs::Snapshot;
 use crate::hybrid::{extract_weighted_terms, query_mentions_tests};
-use crate::prompts::{build_declaration_request, DeclSummary, DonorEvidence};
+use crate::prompts::{
+    build_batched_declaration_request, build_declaration_request, BatchedFileDecls, DeclSummary,
+    DonorEvidence,
+};
 use crate::protocol::{estimate_request_tokens, estimate_text_tokens};
 use crate::syntax::{inspect_source, split_text_units, LineIndex, SourceUnit};
 use crate::types::{
@@ -475,7 +478,7 @@ where
         let (state_toks, max_br_toks, total_toks) = estimate_request_tokens(&req);
         if (state_toks > max_state_tokens
             || state_toks + max_br_toks > max_state_tokens + max_branch_tokens
-            || total_toks > max_state_tokens + max_branch_tokens.saturating_mul(2))
+            || total_toks > max_state_tokens + max_branch_tokens.saturating_mul(4))
             && group.len() > 1
         {
             let mid = group.len().div_ceil(2);
@@ -517,8 +520,11 @@ where
                     let base = match prompt_mode {
                         PromptMode::Noul => {
                             let rel = scores.get(&format!("rel{i}")).copied().unwrap_or(0.0);
-                            let scope = scores.get(&format!("scope{i}")).copied().unwrap_or(0.0);
-                            rel.min(scope)
+                            if let Some(&scope) = scores.get(&format!("scope{i}")) {
+                                rel.min(scope)
+                            } else {
+                                rel
+                            }
                         }
                         PromptMode::ScoreChoice => {
                             scores.get(&format!("s{i}")).copied().unwrap_or(0.0)
@@ -784,6 +790,397 @@ where
             .collect(),
         provider_failure,
     }
+}
+
+/// Evaluate declarations across multiple compact files in ONE single KV-cached System One call.
+/// Falls back cleanly to per-file `select_file` on payload overflow or partial invalidation.
+pub async fn select_files_batched<F>(
+    items: &[(&Snapshot, f64)],
+    query: &str,
+    evaluator: &Evaluator,
+    check_fresh: F,
+) -> Vec<SelectionOutcome>
+where
+    F: Fn() -> Result<(), EvalError>,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 {
+        let (snap, score) = items[0];
+        return vec![
+            select_file(snap, query, score, evaluator, None, None, Some(1), &check_fresh).await,
+        ];
+    }
+
+    let thresholds = evaluator.profile().thresholds;
+    let prompt_mode = evaluator.profile().prompt_mode;
+    let max_state_tokens = evaluator.profile().max_state_tokens;
+    let max_branch_tokens = evaluator.profile().max_branch_tokens;
+    let model = evaluator.profile().model.clone();
+    let asks_tests = query_mentions_tests(query);
+
+    struct PreparedFile<'a> {
+        snapshot: &'a Snapshot,
+        file_score: f64,
+        lines: Vec<&'a str>,
+        index: LineIndex,
+        inspection: crate::syntax::Inspection,
+        full_decl_spans: HashMap<String, (usize, usize)>,
+        units: Vec<SourceUnit>,
+        decls: Vec<DeclSummary>,
+    }
+
+    let mut prepared: Vec<PreparedFile<'_>> = Vec::with_capacity(items.len());
+    for &(snap, file_score) in items {
+        let source = snap.source.as_str();
+        let lines: Vec<&str> = source.split('\n').collect();
+        let index = LineIndex::build(source);
+        let inspection = inspect_source(&snap.path, source, SOURCE_UNIT_BYTES.max(source.len()));
+        let mut full_decl_spans: HashMap<String, (usize, usize)> = HashMap::new();
+        for u in &inspection.units {
+            if u.class_context || u.name == "source" || u.name == "imports" {
+                continue;
+            }
+            let entry = full_decl_spans
+                .entry(u.name.clone())
+                .or_insert((u.range.start_line, u.range.end_line));
+            entry.0 = entry.0.min(u.range.start_line);
+            entry.1 = entry.1.max(u.range.end_line);
+        }
+        let mut units: Vec<SourceUnit> = inspection
+            .units
+            .iter()
+            .filter(|u| u.name != "imports")
+            .cloned()
+            .collect();
+        if units.is_empty() {
+            units = inspection.units.clone();
+        }
+        if inspection.fallback_reason.is_some() || units.iter().all(|u| u.partial) {
+            units = split_text_units(
+                source,
+                &index,
+                LineRange {
+                    start_line: 1,
+                    end_line: lines.len().max(1),
+                },
+                "source",
+                SOURCE_UNIT_BYTES,
+                false,
+            );
+        }
+        let has_non_test = units
+            .iter()
+            .any(|u| !(u.name.starts_with("tests.") || u.name.starts_with("tests::")));
+        if !asks_tests && has_non_test {
+            units.retain(|u| !(u.name.starts_with("tests.") || u.name.starts_with("tests::")));
+        }
+        let decls: Vec<DeclSummary> = units
+            .iter()
+            .map(|u| DeclSummary {
+                name: u.name.clone(),
+                start_line: u.range.start_line,
+                end_line: u.range.end_line,
+            })
+            .collect();
+        prepared.push(PreparedFile {
+            snapshot: snap,
+            file_score,
+            lines,
+            index,
+            inspection,
+            full_decl_spans,
+            units,
+            decls,
+        });
+    }
+
+    let batched_inputs: Vec<BatchedFileDecls<'_>> = prepared
+        .iter()
+        .map(|p| BatchedFileDecls {
+            path: &p.snapshot.path,
+            source_context: p.snapshot.source.as_str(),
+            declarations: &p.decls,
+        })
+        .collect();
+    let req = build_batched_declaration_request(&model, prompt_mode, query, &batched_inputs);
+    let (state_toks, max_br_toks, total_toks) = estimate_request_tokens(&req);
+    let fits = state_toks <= max_state_tokens
+        && state_toks + max_br_toks <= max_state_tokens + max_branch_tokens
+        && total_toks <= max_state_tokens + max_branch_tokens.saturating_mul(4);
+
+    if !fits {
+        let mut out = Vec::with_capacity(items.len());
+        for &(snap, score) in items {
+            out.push(
+                select_file(snap, query, score, evaluator, None, None, Some(1), &check_fresh).await,
+            );
+        }
+        return out;
+    }
+
+    let scores_res = evaluator
+        .evaluate_scores(
+            &req,
+            EvalMeta {
+                stage: "select",
+                navigation: false,
+            },
+            &check_fresh,
+        )
+        .await;
+
+    let scores = match scores_res {
+        Ok(s) => s,
+        Err(EvalError::PayloadTooLarge { .. } | EvalError::SourceInvalid) => {
+            let mut out = Vec::with_capacity(items.len());
+            for &(snap, score) in items {
+                out.push(
+                    select_file(snap, query, score, evaluator, None, None, Some(1), &check_fresh)
+                        .await,
+                );
+            }
+            return out;
+        }
+        Err(err) => {
+            let kind = err.kind_str().to_string();
+            let msg = err.to_string();
+            return items
+                .iter()
+                .map(|&(snap, score)| SelectionOutcome {
+                    file: FileEvidence {
+                        path: snap.path.clone(),
+                        content_hash: snap.content_hash.clone(),
+                        score,
+                        roles: Vec::new(),
+                        priority: None,
+                        selected: Vec::new(),
+                        excerpts: Vec::new(),
+                        all_excerpts: Vec::new(),
+                        selected_presentation_excerpts: Vec::new(),
+                        source_decisions: Vec::new(),
+                        leads: Vec::new(),
+                        source_omitted: false,
+                    },
+                    declarations: Vec::new(),
+                    groups: 1,
+                    issues: vec![IssueCount {
+                        kind: kind.clone(),
+                        count: 1,
+                    }],
+                    provider_failure: Some(msg.clone()),
+                })
+                .collect();
+        }
+    };
+
+    let mut outcomes = Vec::with_capacity(prepared.len());
+    for (fi, pf) in prepared.into_iter().enumerate() {
+        let source = pf.snapshot.source.as_str();
+        let range_for_span = |span: ByteSpan| -> EvidenceRange {
+            let start_line = pf.index.line_at_byte(span.start);
+            let end_line = pf.index.line_at_byte(span.end.saturating_sub(1).max(span.start));
+            let (ls, le) = pf.index.byte_span(LineRange {
+                start_line,
+                end_line,
+            });
+            if span.start != ls || span.end != le {
+                EvidenceRange {
+                    start_line,
+                    end_line,
+                    source_byte_start: Some(span.start),
+                    source_byte_end: Some(span.end),
+                }
+            } else {
+                EvidenceRange {
+                    start_line,
+                    end_line,
+                    source_byte_start: None,
+                    source_byte_end: None,
+                }
+            }
+        };
+
+        let mut selected: Vec<ByteSpan> = Vec::new();
+        let mut source_decisions: HashMap<(usize, usize), SourceDecision> = HashMap::new();
+        let mut leads: HashMap<(String, usize, usize), ReadingLead> = HashMap::new();
+
+        for (di, unit) in pf.units.iter().enumerate() {
+            let key = match prompt_mode {
+                PromptMode::Noul => format!("rel_{fi}_{di}"),
+                PromptMode::ScoreChoice => format!("s_{fi}_{di}"),
+            };
+            let combined = scores.get(&key).copied().unwrap_or(0.0);
+            let span = ByteSpan {
+                start: unit.source_byte_start,
+                end: unit.source_byte_end,
+            };
+            source_decisions.insert(
+                (span.start, span.end),
+                SourceDecision {
+                    range: range_for_span(span),
+                    score: combined,
+                },
+            );
+            if combined > thresholds.admit {
+                selected.push(span);
+            }
+            if combined > thresholds.lead && !unit.class_context {
+                let r = range_for_span(span);
+                let (full_s, full_e) = pf
+                    .full_decl_spans
+                    .get(&unit.name)
+                    .copied()
+                    .unwrap_or((r.start_line, r.end_line));
+                leads
+                    .entry((unit.name.clone(), full_s, full_e))
+                    .and_modify(|existing| existing.score = existing.score.max(combined))
+                    .or_insert(ReadingLead {
+                        name: unit.name.clone(),
+                        start_line: full_s,
+                        end_line: full_e,
+                        source_byte_start: None,
+                        source_byte_end: None,
+                        score: combined,
+                    });
+            }
+        }
+
+        let merged_selected = merge_spans(selected);
+        let selected_ranges: Vec<EvidenceRange> =
+            merged_selected.iter().copied().map(&range_for_span).collect();
+
+        let build_excerpts_local = |spans: &[ByteSpan]| -> Vec<Excerpt> {
+            let mut whole_ranges: Vec<LineRange> = Vec::new();
+            let mut partial_spans: Vec<ByteSpan> = Vec::new();
+            for &sp in spans {
+                let r = range_for_span(sp);
+                if r.is_partial() {
+                    partial_spans.push(sp);
+                } else {
+                    whole_ranges.push(r.line_range());
+                }
+            }
+            let is_rust = pf.snapshot.path.ends_with(".rs");
+            if !is_rust {
+                for u in &pf.inspection.units {
+                    if spans
+                        .iter()
+                        .any(|sp| sp.start < u.source_byte_end && sp.end > u.source_byte_start)
+                    {
+                        for &hdr in &u.owner_headers {
+                            if u.range.start_line.saturating_sub(hdr.end_line) <= 12 {
+                                let (hs, he) = pf.index.byte_span(hdr);
+                                if he.saturating_sub(hs) <= SOURCE_UNIT_BYTES {
+                                    whole_ranges.push(hdr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let pad = if whole_ranges.len() > 1 { 0 } else { 1 };
+            let mut expanded_spans = partial_spans;
+            for lr in whole_ranges {
+                let s_line = lr.start_line.saturating_sub(pad).max(1);
+                let e_line = (lr.end_line + pad).min(pf.lines.len().max(1));
+                let (bs, be) = pf.index.byte_span(LineRange {
+                    start_line: s_line,
+                    end_line: e_line,
+                });
+                expanded_spans.push(ByteSpan { start: bs, end: be });
+            }
+            let bounded_spans = merge_spans_bounded(expanded_spans, &pf.index, 55);
+            bounded_spans
+                .into_iter()
+                .filter_map(|sp| {
+                    let r = range_for_span(sp);
+                    let mut start_line = r.start_line;
+                    let mut end_line = r.end_line;
+                    let overlaps_chunk = pf.inspection.units.iter().any(|u| {
+                        u.partial && u.range.start_line <= end_line && u.range.end_line >= start_line
+                    });
+                    let partial = r.is_partial() || overlaps_chunk;
+                    let text = if r.is_partial() {
+                        source[sp.start..sp.end].to_string()
+                    } else {
+                        while start_line < end_line {
+                            let t = pf.lines[start_line - 1].trim();
+                            if t.is_empty()
+                                || matches!(t, "}" | "};" | "}," | ");" | "])" | "});")
+                            {
+                                start_line += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        while end_line > start_line {
+                            let t = pf.lines[end_line - 1].trim();
+                            if t.is_empty()
+                                || t.starts_with("//")
+                                || t.starts_with("/*")
+                                || t.starts_with('*')
+                                || t.starts_with("*/")
+                                || t.starts_with("#[")
+                            {
+                                end_line -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        pf.lines[start_line - 1..end_line].join("\n")
+                    };
+                    if text.trim().is_empty() {
+                        return None;
+                    }
+                    Some(Excerpt {
+                        start_line,
+                        end_line,
+                        source: text,
+                        source_byte_start: if r.is_partial() { Some(sp.start) } else { None },
+                        source_byte_end: if r.is_partial() { Some(sp.end) } else { None },
+                        partial,
+                    })
+                })
+                .collect()
+        };
+
+        let all_excerpts = build_excerpts_local(&merged_selected);
+        let strong_spans: Vec<ByteSpan> = source_decisions
+            .iter()
+            .filter(|(_, d)| d.score > thresholds.source_display)
+            .map(|((s, e), _)| ByteSpan { start: *s, end: *e })
+            .collect();
+        let excerpts = if strong_spans.is_empty() {
+            all_excerpts.clone()
+        } else {
+            build_excerpts_local(&merge_spans(strong_spans))
+        };
+
+        outcomes.push(SelectionOutcome {
+            file: FileEvidence {
+                path: pf.snapshot.path.clone(),
+                content_hash: pf.snapshot.content_hash.clone(),
+                score: pf.file_score,
+                roles: Vec::new(),
+                priority: None,
+                selected: selected_ranges,
+                excerpts,
+                all_excerpts: all_excerpts.clone(),
+                selected_presentation_excerpts: all_excerpts,
+                source_decisions: source_decisions.into_values().collect(),
+                leads: leads.into_values().collect(),
+                source_omitted: false,
+            },
+            declarations: pf.units.iter().map(|u| (u.name.clone(), u.range)).collect(),
+            groups: 1,
+            issues: Vec::new(),
+            provider_failure: None,
+        });
+    }
+
+    outcomes
 }
 
 fn merge_spans_bounded(
