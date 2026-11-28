@@ -158,10 +158,13 @@ pub fn build_navigation_request(
                 m.insert("kind".into(), json!("file"));
                 m.insert("path".into(), json!(item.path));
                 m.insert("size_bytes".into(), json!(file_preview.size_bytes));
+                if !file_preview.range.is_empty() {
+                    m.insert("range".into(), json!(file_preview.range));
+                }
                 if !compact_decls.is_empty() {
                     m.insert("decls".into(), json!(compact_decls));
                 }
-                m.insert("snippet".into(), json!(file_preview.text));
+                m.insert("source".into(), json!(file_preview.text));
                 Value::Object(m)
             }
             NavigationPayload::Directory { .. } => {

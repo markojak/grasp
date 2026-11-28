@@ -1203,7 +1203,7 @@ fn merge_spans_bounded(
             let gap_lines = index
                 .line_at_byte(sp.start)
                 .saturating_sub(index.line_at_byte(last.end.saturating_sub(1).max(last.start)));
-            if gap_lines <= 1 {
+            if gap_lines <= 3 {
                 let start_l = index.line_at_byte(last.start);
                 let end_l = index.line_at_byte(sp.end.saturating_sub(1).max(last.start));
                 if end_l.saturating_sub(start_l) < max_merged_lines {
