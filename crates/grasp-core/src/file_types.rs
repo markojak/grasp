@@ -190,7 +190,10 @@ pub fn classify_file(path: &str, shebang_line: Option<&str>) -> FileType {
             | "turbo.json"
             | "vitest.config.ts"
             | "astro.config.mjs"
+            | ".dev.vars.example"
+            | ".gitward.json"
     ) || name.starts_with(".env.")
+        || name.starts_with(".dev.vars.")
         || is_json_config(&name)
     {
         return FileType::Config;

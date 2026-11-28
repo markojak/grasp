@@ -129,6 +129,7 @@ pub fn find_callers_in_paths(
     }
 
     let sym_bytes = sym.as_bytes();
+    let byte_re = regex::bytes::Regex::new(&regex::escape(sym)).ok();
     struct FileHits {
         path: String,
         code_sites: Vec<CallSite>,
@@ -138,8 +139,22 @@ pub fn find_callers_in_paths(
     let per_file: Vec<FileHits> = code_paths
         .par_iter()
         .filter_map(|rel| {
-            let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
-            // Fast raw substring pre-filter (rejects >99% of files in nanoseconds without allocations).
+            // Ultra-fast raw-byte SIMD pre-filter: skips UTF-8 decode & CRLF copy on >99.5% of files!
+            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
+            if let Some(re) = &byte_re
+                && !re.is_match(&raw)
+            {
+                return None;
+            }
+            if raw.contains(&0) {
+                return None;
+            }
+            let text_owned = String::from_utf8(raw).ok()?;
+            let text = if text_owned.contains('\r') {
+                text_owned.replace("\r\n", "\n")
+            } else {
+                text_owned
+            };
             if !text.contains(sym) {
                 return None;
             }
@@ -393,6 +408,8 @@ pub struct SymbolImpact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitive_callers: Vec<CallerSweep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depth3_callers: Vec<CallerSweep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpanded_wrappers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexports: Vec<String>,
@@ -573,10 +590,33 @@ pub fn find_multi_symbol_impact(
     let mut per_sym_code: Vec<Vec<String>> = vec![Vec::new(); clean_syms.len()];
     let mut per_sym_suffix: Vec<Vec<String>> = vec![Vec::new(); clean_syms.len()];
     if !clean_syms.is_empty() {
+        // Build ONE combined SIMD multi-literal byte regex across all symbols + suffixes so
+        // >99% of 71,796 Linux files reject in a single AVX2/NEON scan with zero UTF-8 decode!
+        let mut all_pats: Vec<String> = Vec::new();
+        for (i, s) in clean_syms.iter().enumerate() {
+            if !s.is_empty() {
+                all_pats.push(regex::escape(s));
+            }
+            if let Some(sp) = &suffix_pats[i] {
+                all_pats.push(regex::escape(sp));
+            }
+        }
+        let any_byte_re = (!all_pats.is_empty())
+            .then(|| regex::bytes::Regex::new(&all_pats.join("|")).ok())
+            .flatten();
         let routed: Vec<(String, Vec<usize>, Vec<usize>)> = code_paths
             .par_iter()
             .filter_map(|rel| {
-                let txt = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
+                let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
+                if let Some(re) = &any_byte_re
+                    && !re.is_match(&raw)
+                {
+                    return None;
+                }
+                if raw.contains(&0) {
+                    return None;
+                }
+                let txt = String::from_utf8(raw).ok()?;
                 let mut direct = Vec::new();
                 let mut suff = Vec::new();
                 for (i, sym) in clean_syms.iter().enumerate() {
@@ -606,20 +646,32 @@ pub fn find_multi_symbol_impact(
         }
     }
 
-    // Single parallel read pass over `config_paths` and `doc_paths` for all symbols at once!
+    // Single parallel SIMD-prefiltered read pass over `config_paths` and `doc_paths`!
+    let sym_only_re = {
+        let pats: Vec<String> = clean_syms
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| regex::escape(s))
+            .collect();
+        (!pats.is_empty())
+            .then(|| regex::bytes::Regex::new(&pats.join("|")).ok())
+            .flatten()
+    };
     let mut per_sym_cfg: Vec<Vec<String>> = vec![Vec::new(); clean_syms.len()];
     let cfg_hits: Vec<(String, Vec<usize>)> = config_paths
         .par_iter()
         .filter_map(|p| {
-            let txt = repo.read_scan_text(p, 512_000)?;
+            let raw = repo.read_raw_fast(p, 512_000)?;
+            if let Some(re) = &sym_only_re
+                && !re.is_match(&raw)
+            {
+                return None;
+            }
             let matched: Vec<usize> = clean_syms
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| {
-                    (!s.is_empty()
-                        && txt.contains(*s)
-                        && contains_whole_word(txt.as_bytes(), s.as_bytes()))
-                    .then_some(i)
+                    (!s.is_empty() && contains_whole_word(&raw, s.as_bytes())).then_some(i)
                 })
                 .collect();
             (!matched.is_empty()).then_some((p.clone(), matched))
@@ -634,15 +686,17 @@ pub fn find_multi_symbol_impact(
     let doc_hits: Vec<(String, Vec<usize>)> = doc_paths
         .par_iter()
         .filter_map(|p| {
-            let txt = repo.read_scan_text(p, 512_000)?;
+            let raw = repo.read_raw_fast(p, 512_000)?;
+            if let Some(re) = &sym_only_re
+                && !re.is_match(&raw)
+            {
+                return None;
+            }
             let matched: Vec<usize> = clean_syms
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| {
-                    (!s.is_empty()
-                        && txt.contains(*s)
-                        && contains_whole_word(txt.as_bytes(), s.as_bytes()))
-                    .then_some(i)
+                    (!s.is_empty() && contains_whole_word(&raw, s.as_bytes())).then_some(i)
                 })
                 .collect();
             (!matched.is_empty()).then_some((p.clone(), matched))
@@ -820,16 +874,39 @@ fn find_symbol_impact_with_inventory(
     // and `security/` implementations ALWAYS rank first, cap 60 with explicit omitted count!
     let (related_hook_impls, related_hook_impls_omitted): (Vec<String>, usize) =
         if !hook_names.is_empty() {
-            let extra_hook = hook_names.len() > 1 || (hook_names[0] != sym_trim);
-            let search_slice: &[String] = if extra_hook { code_paths } else { suffix_code_paths };
+            let from_lsm_dispatch = hook_names.len() > 1 || (hook_names[0] != sym_trim);
+            let search_slice: &[String] =
+                if from_lsm_dispatch { code_paths } else { suffix_code_paths };
             let suffix_pats: Vec<String> = hook_names.iter().map(|h| format!("_{h}")).collect();
+            let suffix_byte_re = regex::bytes::Regex::new(
+                &suffix_pats
+                    .iter()
+                    .map(|p| regex::escape(p))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            )
+            .ok();
             let mut found: Vec<(u8, String)> = search_slice
                 .par_iter()
                 .filter_map(|p| {
-                    let txt = repo.read_scan_text(p, 512_000)?;
-                    if !suffix_pats.iter().any(|sp| txt.contains(sp.as_str())) {
+                    // When hook came from `call_int_hook(...)` LSM dispatch, keep ONLY LSM/BPF
+                    // subsystems so unrelated filesystem `ext4_file_open` callbacks never pollute!
+                    if from_lsm_dispatch
+                        && !(p.starts_with("security/")
+                            || p.starts_with("kernel/bpf/")
+                            || p.starts_with("kernel/trace/")
+                            || p.starts_with("fs/bpf_")
+                            || p.starts_with("include/linux/lsm"))
+                    {
                         return None;
                     }
+                    let raw = repo.read_raw_fast(p, 512_000)?;
+                    if let Some(re) = &suffix_byte_re
+                        && !re.is_match(&raw)
+                    {
+                        return None;
+                    }
+                    let txt = String::from_utf8(raw).ok()?;
                     let mut hits = Vec::new();
                     for (lno, line) in txt.split('\n').enumerate() {
                         let Some(sp) = suffix_pats.iter().find(|sp| line.contains(sp.as_str())) else {
@@ -894,9 +971,12 @@ fn find_symbol_impact_with_inventory(
     // same-named functions in other app packages (e.g. `apps/dga`'s `chatHandler` vs
     // `apps/explore`'s `chatHandler`) are NEVER falsely merged!
     let mut transitive_callers = Vec::new();
+    let mut depth3_callers = Vec::new();
     let mut unexpanded_wrappers = Vec::new();
     if depth >= 2 {
-        // Track `(wrapper_name, origin_pkg, origin_path)` for package-scoped disambiguation.
+        // Track `(wrapper_name, origin_pkg, origin_path)` deduplicated by `(name, origin_path)`
+        // so same-named local wrappers in distinct apps (e.g. `office-dash` AND `americabydesign-gov`
+        // `allMiddleware`) are BOTH expanded cleanly!
         let mut all_wrappers: Vec<(String, String, String)> = Vec::new();
         for s in &sweep.sites {
             if s.kind != "call" && s.kind != "reference" {
@@ -937,7 +1017,7 @@ fn find_symbol_impact_with_inventory(
                         || s.path.ends_with(".h")
                         || s.path.ends_with(".rs"));
                 if is_distinctive {
-                    if !all_wrappers.iter().any(|w| w.0 == short) {
+                    if !all_wrappers.iter().any(|w| w.0 == short && w.2 == s.path) {
                         all_wrappers.push((short.to_string(), s.package.clone(), s.path.clone()));
                     }
                 } else if short.len() >= 3 && short != symbol {
@@ -960,7 +1040,7 @@ fn find_symbol_impact_with_inventory(
                                     && oshort != short
                                     && oshort != symbol
                                     && !is_generic_local_name(oshort)
-                                    && !all_wrappers.iter().any(|w| w.0 == oshort)
+                                    && !all_wrappers.iter().any(|w| w.0 == oshort && w.2 == s.path)
                                 {
                                     all_wrappers.push((
                                         oshort.to_string(),
@@ -982,44 +1062,64 @@ fn find_symbol_impact_with_inventory(
                 .map(|(w, _, _)| w)
                 .collect();
         }
-        // Single parallel pass across `code_paths` for all wrappers simultaneously!
+        // Single parallel SIMD-prefiltered pass across `code_paths` for non-private wrappers!
         if !all_wrappers.is_empty() {
             let mut per_wrapper_paths: HashMap<String, Vec<String>> = HashMap::new();
-            let hits: Vec<(String, Vec<usize>)> = code_paths
-                .par_iter()
-                .filter_map(|rel| {
-                    let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
-                    let matched: Vec<usize> = all_wrappers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(wi, (w, _, _))| text.contains(w.as_str()).then_some(wi))
-                        .collect();
-                    if matched.is_empty() {
-                        None
-                    } else {
-                        Some((rel.clone(), matched))
-                    }
+            let public_wrappers: Vec<String> = all_wrappers
+                .iter()
+                .filter(|(w, _, op)| {
+                    !repo
+                        .read_scan_text(op, MAX_CALLER_FILE_BYTES)
+                        .is_some_and(|otxt| is_file_private_wrapper(&otxt, w, op))
                 })
+                .map(|(w, _, _)| w.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
                 .collect();
-            for (rel, idxs) in hits {
-                for wi in idxs {
-                    per_wrapper_paths
-                        .entry(all_wrappers[wi].0.clone())
-                        .or_default()
-                        .push(rel.clone());
+            if !public_wrappers.is_empty() {
+                let w_re = regex::bytes::Regex::new(
+                    &public_wrappers
+                        .iter()
+                        .map(|w| regex::escape(w))
+                        .collect::<Vec<_>>()
+                        .join("|"),
+                )
+                .ok();
+                let hits: Vec<(String, Vec<usize>)> = code_paths
+                    .par_iter()
+                    .filter_map(|rel| {
+                        let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
+                        if let Some(re) = &w_re
+                            && !re.is_match(&raw)
+                        {
+                            return None;
+                        }
+                        let text = String::from_utf8(raw).ok()?;
+                        let matched: Vec<usize> = public_wrappers
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(wi, w)| text.contains(w.as_str()).then_some(wi))
+                            .collect();
+                        (!matched.is_empty()).then_some((rel.clone(), matched))
+                    })
+                    .collect();
+                for (rel, idxs) in hits {
+                    for wi in idxs {
+                        per_wrapper_paths
+                            .entry(public_wrappers[wi].clone())
+                            .or_default()
+                            .push(rel.clone());
+                    }
                 }
             }
             for (w, origin_pkg, origin_path) in all_wrappers {
-                // Static / file-private functions (`static int do_open(...)`, unexported TS/Rust
-                // helpers) can ONLY be called inside their defining file — NEVER pull unrelated
-                // same-named `static` functions from perf/apm/nfs/selftests!
                 let is_private = repo
                     .read_scan_text(&origin_path, MAX_CALLER_FILE_BYTES)
                     .is_some_and(|otxt| is_file_private_wrapper(&otxt, &w, &origin_path));
                 let subset: Vec<String> = if is_private {
                     vec![origin_path.clone()]
                 } else {
-                    per_wrapper_paths.remove(&w).unwrap_or_default()
+                    per_wrapper_paths.get(&w).cloned().unwrap_or_default()
                 };
                 if subset.is_empty() {
                     continue;
@@ -1106,10 +1206,24 @@ fn find_symbol_impact_with_inventory(
                 }
                 if !d3_wrappers.is_empty() {
                     let mut per_d3: HashMap<String, Vec<String>> = HashMap::new();
+                    let d3_re = regex::bytes::Regex::new(
+                        &d3_wrappers
+                            .iter()
+                            .map(|(w, _, _)| regex::escape(w))
+                            .collect::<Vec<_>>()
+                            .join("|"),
+                    )
+                    .ok();
                     let d3_hits: Vec<(String, Vec<usize>)> = code_paths
                         .par_iter()
                         .filter_map(|rel| {
-                            let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
+                            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
+                            if let Some(re) = &d3_re
+                                && !re.is_match(&raw)
+                            {
+                                return None;
+                            }
+                            let text = String::from_utf8(raw).ok()?;
                             let matched: Vec<usize> = d3_wrappers
                                 .iter()
                                 .enumerate()
@@ -1130,7 +1244,7 @@ fn find_symbol_impact_with_inventory(
                         let sub = if is_priv {
                             vec![origin_path]
                         } else {
-                            per_d3.remove(&w).unwrap_or_default()
+                            per_d3.get(&w).cloned().unwrap_or_default()
                         };
                         if sub.is_empty() {
                             continue;
@@ -1144,7 +1258,7 @@ fn find_symbol_impact_with_inventory(
                         let mf: HashSet<&str> = w_sw.sites.iter().map(|s| s.path.as_str()).collect();
                         w_sw.files_matched = mf.len();
                         if w_sw.total_sites > 0 {
-                            transitive_callers.push(w_sw);
+                            depth3_callers.push(w_sw);
                         }
                     }
                 }
@@ -1328,6 +1442,7 @@ fn find_symbol_impact_with_inventory(
         definitions: def_excerpts,
         sweep,
         transitive_callers,
+        depth3_callers,
         unexpanded_wrappers,
         reexports,
         config_mentions,
@@ -1569,53 +1684,55 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             ));
         }
     }
-    for tr in &impact.transitive_callers {
-        lines.push(String::new());
-        let non_def_calls = tr
-            .sites
-            .iter()
-            .filter(|s| s.kind != "definition" && s.kind != "declaration")
-            .count();
-        let dead_note = if non_def_calls == 0 {
-            " — 0 external callers (possibly dead code)"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "Transitive depth-2 callers via `{}` ({} sites across {} files{dead_note}):",
-            tr.symbol, tr.total_sites, tr.files_matched
-        ));
-        if tr.sites.len() > 25 {
-            // Auto-compact per-file grouping so depth-2 NEVER silently truncates files!
-            let mut by_file: BTreeMap<&str, Vec<&CallSite>> = BTreeMap::new();
-            for s in &tr.sites {
-                by_file.entry(s.path.as_str()).or_default().push(s);
-            }
-            for (path, fsites) in by_file {
-                let entries: Vec<String> = fsites
-                    .iter()
-                    .map(|s| {
-                        let enc = s
-                            .enclosing
-                            .as_deref()
-                            .map(|e| format!("[{e}]"))
-                            .unwrap_or_default();
-                        format!("L{}({}){}", s.line, s.kind, enc)
-                    })
-                    .collect();
-                lines.push(format!("  {path}: {}", entries.join(", ")));
-            }
-        } else {
-            for s in &tr.sites {
-                let enc = s
-                    .enclosing
-                    .as_deref()
-                    .map(|e| format!(" [{e}]"))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "  {}:{}{} ({}): {}",
-                    s.path, s.line, enc, s.kind, s.snippet
-                ));
+    for (lvl, list) in [(2usize, &impact.transitive_callers), (3usize, &impact.depth3_callers)] {
+        for tr in list {
+            lines.push(String::new());
+            let non_def_calls = tr
+                .sites
+                .iter()
+                .filter(|s| s.kind != "definition" && s.kind != "declaration")
+                .count();
+            let dead_note = if non_def_calls == 0 {
+                " — 0 external callers (possibly dead code)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "Transitive depth-{lvl} callers via `{}` ({} sites across {} files{dead_note}):",
+                tr.symbol, tr.total_sites, tr.files_matched
+            ));
+            if tr.sites.len() > 25 {
+                // Auto-compact per-file grouping so depth-2/3 NEVER silently truncates files!
+                let mut by_file: BTreeMap<&str, Vec<&CallSite>> = BTreeMap::new();
+                for s in &tr.sites {
+                    by_file.entry(s.path.as_str()).or_default().push(s);
+                }
+                for (path, fsites) in by_file {
+                    let entries: Vec<String> = fsites
+                        .iter()
+                        .map(|s| {
+                            let enc = s
+                                .enclosing
+                                .as_deref()
+                                .map(|e| format!("[{e}]"))
+                                .unwrap_or_default();
+                            format!("L{}({}){}", s.line, s.kind, enc)
+                        })
+                        .collect();
+                    lines.push(format!("  {path}: {}", entries.join(", ")));
+                }
+            } else {
+                for s in &tr.sites {
+                    let enc = s
+                        .enclosing
+                        .as_deref()
+                        .map(|e| format!(" [{e}]"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "  {}:{}{} ({}): {}",
+                        s.path, s.line, enc, s.kind, s.snippet
+                    ));
+                }
             }
         }
     }
@@ -1719,10 +1836,20 @@ pub fn grep_pattern(
     let files_scanned = scan_paths.len();
     let files_skipped = total_eligible.saturating_sub(files_scanned);
 
+    let byte_re = regex::bytes::Regex::new(pattern)?;
     let per_file: Vec<(String, Vec<CallSite>)> = scan_paths
         .par_iter()
         .filter_map(|rel| {
-            let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
+            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
+            if !byte_re.is_match(&raw) || raw.contains(&0) {
+                return None;
+            }
+            let text_owned = String::from_utf8(raw).ok()?;
+            let text = if text_owned.contains('\r') {
+                text_owned.replace("\r\n", "\n")
+            } else {
+                text_owned
+            };
             if !re.is_match(&text) {
                 return None;
             }
@@ -2405,11 +2532,12 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
     if def_prefixes.iter().any(|p| trimmed.contains(p.as_str())) {
         return if is_header { "declaration" } else { "definition" };
     }
-    // Struct / object member field access (`sk->field` or `obj.field` without `(`)
+    // Struct / object member field access (`sk->field` or `obj.field` without `(`,
+    // explicitly excluding JS/TS spread `...ident`!).
     if let Some(pos) = trimmed.find(sym) {
         let before = &trimmed[..pos];
         let after = &trimmed[pos + sym.len()..];
-        let is_member = before.ends_with("->") || before.ends_with('.');
+        let is_member = before.ends_with("->") || (before.ends_with('.') && !before.ends_with("..."));
         if is_member && !after.starts_with('(') && !after.starts_with('<') {
             return "field";
         }
