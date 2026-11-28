@@ -118,4 +118,121 @@ Chronological technical log of every hill-climb round (`HC0`, `HC1`, …): exact
 - **File Recall (must+useful):** **`0.7361`** (`+10.78 pp` above R8 `0.6283`!).
 - **Span Recall:** **`0.9333` (`>=50%`) / `0.9472` (any)** (`+4.16 pp` above R8!).
 - **Calibration Error (ECE, 10-bin):** **`0.0144`** across all 18 queries (`n = 1,418`, `0.0119` dev, Brier `0.0446` all / `0.0361` holdout — **clears `< 0.030` bar!**).
+
+---
+
+## HC4 — Instant `grasp impact`/`def`, Parallel Repo Walk, Auto Cross-File Definition Closure, `--exhaustive`, `--format grep`, and `--paths` (`0687f7c`)
+
+### Code Changes
+- **Parallel subtree filesystem walk (`crates/grasp-core/src/fs.rs`):** Parallelized `RepoFilesystem::inventory()` across top-level subtrees with `rayon::par_iter()` using an atomic `seen` counter up to `MAX_ENTRIES = 500_000` and deterministic sorted output.
+- **Instant zero-model-call `grasp impact <SYMBOL>` / alias `def` (`crates/grasp-core/src/callers.rs`, `crates/grasp-cli/src/main.rs`):** Returns full line-numbered definition body(ies) via Tree-sitter, 100% AST/comment-filtered code call sites grouped by package, colocated tests, and applicable `AGENTS.md` files (following symlinks) in `~105 ms` (`america`), `~275 ms` (`monorepo`), `~990 ms` (`linux`). Added `BrokenPipe`-safe `write_stdout_clean`.
+- **Auto cross-file definition closure + `--exhaustive`, `--max-files`, `--format grep`, `--paths` (`retrieve.rs`, `render.rs`, `main.rs`, `SKILL.md`):** Automatically resolves query-relevant helper calls (`ident(`) missing from returned excerpts (0 extra model calls); added compact pipeable `--format grep` and `--paths`.
+
+### Clean-Context Agent Panel (`HC4`)
+- **Composite jumped `4.20 → 7.73 / 10` (`+3.53` full points):**
+  - Claude `monorepo`: **`8.0/10`** (*"Yes, I'd prefer grasp as the first tool! Replaces 5–10 rg+Read steps."*)
+  - Claude `linux`: **`7.0/10`** (up from `2/10` = `+5.0`!)
+  - Claude `america`: **`7.5/10`** (*"Yes, I'd use grasp over rg for most of the work!"*)
+  - Codex `america`: **`8.4/10`** (*"I would prefer grasp for initial discovery and symbol-impact analysis."*)
+- **Actionable feedback collected:** Surface string-literal dynamic bindings (`SEC("lsm/...")`, `name === "EnvValidationError"`), add `grasp grep` for regex/config patterns, add `--depth 2` wrapper expansion, fix Linux `SYSCALL_DEFINE*` & `__ro_after_init` C macro labels.
+
+---
+
+## HC5 — String-Literal Dynamic Bindings, `grasp grep`, `impact --depth 2`, Indirect Test Discovery, Kernel C Macros, and `--fast` (`c72d549`)
+
+### Code Changes
+- **String-literal dynamic binding tracking (`callers.rs`):** Added `strip_comments_only` alongside `strip_comments_and_strings` to cleanly separate `sites` (code), `string_sites` (`SEC("lsm/file_mprotect")`, `name === "EnvValidationError"`), `comment_mentions_filtered`, and `non_code_files_skipped`.
+- **New `grasp grep <PATTERN> [root]` (`callers.rs`, `main.rs`):** Zero-model-call parallel regex search attaching Tree-sitter enclosing functions, `(code)`/`(string)`/`(comment)` tags, per-package counts, and applicable `AGENTS.md` pointers.
+- **Depth-2 wrapper expansion (`--depth 2`), compact `callers --format grep`, `--fast` semantic mode, and kernel C macro parsing (`c_lang.rs`, `callers.rs`, `retrieve.rs`):** Added `collect_kernel_syscall_defs` for `SYSCALL_DEFINE*` and skipped `__ro_after_init`/`__read_mostly`/`__init` qualifiers in `extract_declarator_ident`.
+
+### Clean-Context Agent Panel (`HC5`) & Bugs Caught
+- Claude `monorepo` `7/10`, `america` `6/10`, `linux` `7/10` caught 5 concrete precision gaps: `*.config.ts` (`vitest.config.ts`) classified as `Config` and skipped by `callers`; `grasp grep` skipped JSON/data (`suite.json`), `.hbs`, and `.env.example`; `--depth 2` expanded generic locals (`result`, `gates`, `worker`) and silently capped at 4 wrappers; `"untested symbol"` wording overclaimed when indirect/route tests existed.
+
+---
+
+## HC6 — Executable Config Scanning, Text/JSON/`.hbs`/`.env.example` Grep, Single-Pass 12-Wrapper Depth-2 (`ab39b33`)
+
+### Code Changes
+- Added `is_code_scannable(path)` so `.ts`/`.js`/`.mjs`/`.mts` configs (`vitest.config.ts`, `astro.config.ts`) are always swept by `callers` & `impact`.
+- Allowed public non-secret `.env.example`/`.env.sample`/`.env.template`/`.dev.vars.example` in `fs.rs` and broadened `grep_pattern` to scan all non-binary text files (JSON, `.hbs`, configs, optional `--docs`).
+- Rebuilt `--depth 2` to filter generic local names, scan up to `12` wrappers in a single parallel pass (`tcp_set_state --depth 2` dropped `4.2s → 2.27s` on 97k-file Linux), and print explicit `Unexpanded depth-2 wrappers`. Fixed `c_lang.rs` `__read_mostly` initializer labels and replaced `"untested symbol"` with truthful direct-test wording.
+
+---
+
+## HC7 — Multi-Symbol Comma-Separated `grasp impact --grep` & Auto-Compact Per-File Grouping (`321e285`)
+
+### Code Changes
+- Enabled comma-separated multi-symbol audits (`grasp impact SYM1,SYM2 . --depth 2 --grep '<pat>'`) and auto-compact per-file site grouping when `sites.len() > 35` (preserving 100% of files, lines, kinds, and enclosing functions at 5–8× smaller token footprint).
+- Built **`evals/autoresearch/frontier_hard_bench.py`**: 10 objective, disk-verified multi-repo refactor & impact audit tasks spanning `monorepo`, `america`, and 97k-file `linux` with deterministic automated grading.
+- **Claude Sonnet 5.5 (`hc7_frontier_hard_t3.json`, `max_turns=3`):** `bare` **`6/10 (60.0%)`**, `1,344,179` tokens, `$0.342`, `32.8 s` vs `grasp` **`10/10 (100.0%)`**, `996,835` tokens (`-25.8%`), `$0.239` (`-30.1%`), `16.0 s` (`2.05×` faster) -> **`+40.0 pp` frontier pass-rate lift (CLEARS `>= +30 pp` bar!)**.
+
+---
+
+## HC8 — Truthful Definition Truncation, `field` vs `call` Separation, Constant/Private Depth-2 Bridging, Barrel Re-Exports, Doc Mentions, and Safe Dot-Configs (`f11445b`)
+
+### Code Changes
+- Added `full_end_line`, `truncated`, and `--max-def-lines` (default `200`, `0 = unlimited`) with explicit omission markers (`... (lines X-Y omitted)`).
+- Fixed `return foo(...)` mislabeled `(declaration)` and separated struct/object member accesses (`->field` / `.field`) as `kind = "field"` (excluded from depth-2 function callers).
+- Added intra-file private helper bridging (`signInternalRequest -> post() -> startExperimentRun`), constant wrapper expansion (`pilotEnv`, `runtimeSecrets`), package barrel/re-export detection (`index.ts`, `package.json`), doc mentions (`docs/deploys.md`), separated `direct_tests` vs `colocated_tests`, and allowed tracked non-secret dot-configs (`.gitward.json`, `.oxlintrc.json`, `.npmrc`, etc.).
+- **Codex `GPT-5.6-Sol` medium (`hc8_frontier_codex.json`, 10 multi-repo tasks):** `bare` `7/10 (70.0%)`, `7,050,467` tokens, `$10.575`, `52.7 s` vs `grasp` **`9/10 (90.0%)`**, **`904,648` tokens (`-87.2%` tokens & cost — CLEARS `<= -50%` bar by 37 pp!)**, `17.6 s` (`3.0×` faster!).
+
+---
+
+## HC9 — Nested Template-Literal Parser, Non-Truncating Grouped Depth-2, App-Scoped Isolation, Dead-Code Warnings, Config Mentions, and Hook Suffix Impls (`4a21021`)
+
+### Code Changes
+- Rewrote `strip_comments_and_strings` with a `${...}` brace-depth stack to handle arbitrarily nested JS/TS template literals (fixing `packages/feat/src/cli.ts:318` misclassified as `(string)`).
+- Replaced silent `.take(30)` depth-2 cutoff with auto-compact per-file grouping for `> 25` sites (100% of files & lines shown).
+- Added app-boundary depth-2 isolation (`apps/explore` vs `apps/dga` same-name `chatHandler`), zero-caller dead-code notes, typo warning banner, config/JSON/workflow mentions, kernel suffix/hook implementation discovery (`selinux_inode_unlink`, `bpf_lsm_inode_unlink`), and global `--progress`.
+- **HC9 6-Agent Panel:** `7.50 / 10` (`Claude`: 7.5 / 7.5 / 7.0; `Codex`: 8.0 / 8.0 / 7.0; 6/6 prefer `grasp` first over `rg`).
+
+---
+
+## HC10 — Single-Walk Multi-Symbol Impact, `--docs` + Unlimited `--grep` on Impact, Static Wrapper Isolation, Prioritized Hook Impls, Typo Hints, and Case-Preserving `agents.md` (`f6a8ade`)
+
+### Code Changes
+- Added single-walk `find_multi_symbol_impact` with deduplicated depth-2 rendering, `--docs` + unlimited `--max-matches 0` directly on `grasp impact --grep`, file-private (`static`/unexported) wrapper isolation, prioritized `LSM_HOOK_INIT`/`BTF_ID`/`security/` suffix ranking (cap 60 with omitted count), Levenshtein-`<= 2` `"Did you mean?"` typo hints with exit code `2`, unused-export notes, top-to-bottom per-file line ordering, and case-preserving `resolve_instruction_file_in_dir` (`packages/core/agents.md`).
+- **HC10 6-Agent Panel:** **`7.75 / 10`** (`Codex`: 8.0 / **8.5** / 8.0; `Claude`: 7.5 / 7.0 / 7.5).
+
+---
+
+## HC11 — Single-Pass Multi-Symbol File Scan (`8.3×` Faster on Linux), Auto `call_int_hook` LSM Link, True `--depth 3`, Import-Scoped Depth-2, Exact Barrels, Multi-Symbol `callers` (`51a0b01`)
+
+### Code Changes
+- Single parallel file-read pass across all requested symbols + suffixes (`6` Linux kernel symbols with full bodies dropped **`11.31 s → 1.37 s`, `8.3×` faster**!).
+- Auto-detected C `call_int_hook(<hook>)` / `call_void_hook(<hook>)` inside wrapper definitions; filtered `struct ...` / `EXPORT_SYMBOL` from depth-2; added import-scoped cross-package depth-2 isolation (`@ndstudio/security-headers` vs `@ndstudio/well-known`); implemented true `--depth 3`; restricted barrel re-exports to actually exported symbols; added `*.domains.test.*` / `*.api.test.*` sibling tests; gave `grasp callers` full comma-separated multi-symbol + typo-hint + exit-2 parity.
+
+---
+
+## HC12 / HC12b — SIMD Raw-Byte Prefilter (`read_raw_fast` + `regex::bytes`), `...` Spread Fix, Per-File Wrapper Dedup, and LSM-Only Hook Filter (`30633b9`, `59059f8`)
+
+### Code Changes
+- Added `RepoFilesystem::read_raw_fast` + combined SIMD `regex::bytes::Regex` prefiltering across `find_callers_in_paths`, `find_multi_symbol_impact`, depth-2/3 scans, and `grep_pattern` (zero UTF-8 decode or CRLF copy on >99.5% of non-matching files).
+- Fixed JS/TS spread `...ident` misclassified as `(field)`, classified `.dev.vars.example` & `.gitward.json` as `FileType::Config` (`961/961` exact line parity with `rg` on `america`), keyed depth-2/3 dedup by `(symbol, first_file)` (`apps/office-dash` & `apps/americabydesign-gov` both rendered), labeled depth-3 sections `Transitive depth-3`, and restricted auto-linked LSM hooks to `security/` + `kernel/bpf/`.
+- **HC12b Codex 3-Repo Panel:** **`8.17 / 10`** (`monorepo` **`8.5/10`**, `america` `8.0/10`, `linux` `8.0/10`).
+
+---
+
+## HC13 / HC13b — Brace-Bounded C Auto-Hook Scan, Semantic BM25 Seed Hygiene, and Global `--no-cache` (`2aa1a07`, `badc2ae`)
+
+### Code Changes
+- Stopped C `call_int_hook` scan at the function's closing `}` so `security_file_open` produces `13/13` (`100%` precision) LSM & BPF hook entries with zero bleed into `file_post_open`/`file_truncate`.
+- Excluded `.gitward.json`/`.env.example`/`.dev.vars.example` from semantic BM25 seeds (keeping them in `grasp grep` & `impact`), restoring exact **`0.9583` Must-Find Recall** and **`1.0000` MRR (`18/18` Rank-1 hits)** on pinned `hc13b-pinned-all18`. Made `--no-cache` global across subcommands.
+
+---
+
+## HC14 — Depth-2 Parallel Directory Walk (`grasp impact` Beats `rg` on 97k-File Linux!), Dev-Refitted Calibration (`Holdout ECE 0.0297`), Inline Comment Mentions + `--comments` (`b2f4ae7`)
+
+### Code Changes
+- **Depth-2 parallel `rayon` walk (`fs.rs`):** Expanded depth-1 directories (`drivers/*`, `arch/*`, `apps/*`, `packages/*`) before `into_par_iter()` so every CPU core shares giant top-level trees evenly:
+  - `america` (`10,185` files): `grasp impact --depth 2` **`0.18 s`** (vs `rg -w` `0.12 s`)
+  - `monorepo` (`17,815` files): `grasp impact --depth 2` **`0.33 s`** (vs `rg -w` `0.23 s`)
+  - `linux` (`97,387` files, `1.6 GiB`): `grasp files` **`0.15 s`**, `grasp impact security_file_open --depth 2` **`1.09 s` — beating `rg -w` (`1.12 s`)!**
+- **Dev-only refitted Beta calibration (`calibrate.rs`):** Fitted `(a = 0.7295, b = 1.4501, c = -3.7619)` strictly on the 13 `dev` queries of `hc13b-pinned-all18` (zero holdout leakage); verified via `hc14-replay-all18`:
+  - **Must-Find Recall:** **`0.9583`** (`16/18` @ 1.00) | **MRR:** **`1.0000`** (`18/18` Rank-1 hits) | **Span Recall:** **`0.9333`** (`0.9472` any)
+  - **10-bin ECE (all splits `< 0.030`!):** **All-18 `0.0108`**, **Dev `0.0146`**, **Holdout `0.0297`** (down `-95.9%` from `HC0` `0.2640`!)
+  - **Caller Completeness (`hc14_callers.json`):** **`100.0%` (`392/392` sites, `108/108` files, `0` FP)** in `90 ms` (`america`), `197 ms` (`monorepo`), `955 ms` (`linux`).
+- **Inline comment mentions + `--comments` + grep-mode typo stderr hints (`callers.rs`, `main.rs`):** Captures comment mentions (`<= 5` shown inline in `impact`, full list via `callers --comments`), emits typo hints on stderr in `--format grep`, and updated `callers --help` for comma-separated multi-symbol usage.
+- **HC14 Codex 3-Repo Panel:** **`8.17 / 10`** (`monorepo` `8.0/10`, `america` **`8.5/10`**, `linux` `8.0/10`; `100%` prefer `grasp` first over `rg`).
+
 - **Tests & CI gates:** `cargo test --workspace` (39/39), `--no-default-features` (36/36), `cargo clippy -- -D warnings` (0 warnings), hygiene grep clean.
