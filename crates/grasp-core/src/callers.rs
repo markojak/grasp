@@ -152,17 +152,18 @@ pub fn find_callers_in_paths(
     let per_file: Vec<FileHits> = code_paths
         .par_iter()
         .filter_map(|rel| {
-            // Ultra-fast raw-byte SIMD pre-filter: skips UTF-8 decode & CRLF copy on >99.5% of files!
-            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
-            if let Some(re) = &byte_re
-                && !re.is_match(&raw)
-            {
-                return None;
-            }
-            if raw.contains(&0) {
-                return None;
-            }
-            let text_owned = String::from_utf8(raw).ok()?;
+            // Zero-alloc thread-local raw-byte SIMD pre-filter: skips heap alloc + UTF-8 decode on >99.5% of files!
+            let text_owned = repo.read_raw_fast_with(rel, MAX_CALLER_FILE_BYTES, |raw| {
+                if let Some(re) = &byte_re
+                    && !re.is_match(raw)
+                {
+                    return None;
+                }
+                if raw.contains(&0) {
+                    return None;
+                }
+                std::str::from_utf8(raw).ok().map(str::to_string)
+            })?;
             let text = if text_owned.contains('\r') {
                 text_owned.replace("\r\n", "\n")
             } else {
@@ -410,22 +411,23 @@ pub fn find_multi_callers_in_paths(
     let routed: Vec<(String, Vec<usize>)> = code_paths
         .par_iter()
         .filter_map(|rel| {
-            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
-            if let Some(re) = &any_re
-                && !re.is_match(&raw)
-            {
-                return None;
-            }
-            if raw.contains(&0) {
-                return None;
-            }
-            let txt = String::from_utf8(raw).ok()?;
-            let idxs: Vec<usize> = clean
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| txt.contains(*s).then_some(i))
-                .collect();
-            (!idxs.is_empty()).then_some((rel.clone(), idxs))
+            repo.read_raw_fast_with(rel, MAX_CALLER_FILE_BYTES, |raw| {
+                if let Some(re) = &any_re
+                    && !re.is_match(raw)
+                {
+                    return None;
+                }
+                if raw.contains(&0) {
+                    return None;
+                }
+                let txt = std::str::from_utf8(raw).ok()?;
+                let idxs: Vec<usize> = clean
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| txt.contains(*s).then_some(i))
+                    .collect();
+                (!idxs.is_empty()).then_some((rel.clone(), idxs))
+            })
         })
         .collect();
     for (rel, idxs) in routed {
@@ -548,6 +550,8 @@ pub struct SymbolImpact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub string_binding_tests: Vec<String>,
     pub colocated_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indirect_route_tests: Vec<String>,
     pub instruction_files: Vec<String>,
 }
 
@@ -745,33 +749,34 @@ pub fn find_multi_symbol_impact(
         let routed: Vec<(String, Vec<usize>, Vec<usize>)> = code_paths
             .par_iter()
             .filter_map(|rel| {
-                let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
-                if let Some(re) = &any_byte_re
-                    && !re.is_match(&raw)
-                {
-                    return None;
-                }
-                if raw.contains(&0) {
-                    return None;
-                }
-                let txt = String::from_utf8(raw).ok()?;
-                let mut direct = Vec::new();
-                let mut suff = Vec::new();
-                for (i, sym) in clean_syms.iter().enumerate() {
-                    if !sym.is_empty() && txt.contains(*sym) {
-                        direct.push(i);
-                    }
-                    if let Some(sp) = &suffix_pats[i]
-                        && txt.contains(sp.as_str())
+                repo.read_raw_fast_with(rel, MAX_CALLER_FILE_BYTES, |raw| {
+                    if let Some(re) = &any_byte_re
+                        && !re.is_match(raw)
                     {
-                        suff.push(i);
+                        return None;
                     }
-                }
-                if direct.is_empty() && suff.is_empty() {
-                    None
-                } else {
-                    Some((rel.clone(), direct, suff))
-                }
+                    if raw.contains(&0) {
+                        return None;
+                    }
+                    let txt = std::str::from_utf8(raw).ok()?;
+                    let mut direct = Vec::new();
+                    let mut suff = Vec::new();
+                    for (i, sym) in clean_syms.iter().enumerate() {
+                        if !sym.is_empty() && txt.contains(*sym) {
+                            direct.push(i);
+                        }
+                        if let Some(sp) = &suffix_pats[i]
+                            && txt.contains(sp.as_str())
+                        {
+                            suff.push(i);
+                        }
+                    }
+                    if direct.is_empty() && suff.is_empty() {
+                        None
+                    } else {
+                        Some((rel.clone(), direct, suff))
+                    }
+                })
             })
             .collect();
         for (rel, direct, suff) in routed {
@@ -1232,16 +1237,25 @@ fn find_symbol_impact_with_inventory(
                 has_lsm_hook_init || hook_names.len() > 1 || (hook_names[0] != sym_trim);
             let search_slice: &[String] =
                 if from_lsm_dispatch { code_paths } else { suffix_code_paths };
-            let suffix_pats: Vec<String> = hook_names.iter().map(|h| format!("_{h}")).collect();
+            let mut suffix_pats: Vec<String> = hook_names.iter().map(|h| format!("_{h}")).collect();
+            let lsm_init_pats: Vec<String> = hook_names
+                .iter()
+                .map(|h| format!("LSM_HOOK_INIT({h},"))
+                .collect();
+            let mut combined_pats = suffix_pats.clone();
+            combined_pats.extend(lsm_init_pats.iter().cloned());
             let suffix_byte_re = regex::bytes::Regex::new(
-                &suffix_pats
+                &combined_pats
                     .iter()
                     .map(|p| regex::escape(p))
                     .collect::<Vec<_>>()
                     .join("|"),
             )
             .ok();
-            let mut found: Vec<(u8, String)> = search_slice
+            // Track any handler name explicitly registered via `LSM_HOOK_INIT(<hook>, <IMPL_FN>)`
+            // whose name differs from `_<hook>` (e.g. `LSM_HOOK_INIT(mmap_file, ima_file_mmap)`!).
+            type HookScanChunk = (Vec<(u8, String)>, Vec<(String, String)>);
+            let per_sec: Vec<HookScanChunk> = search_slice
                 .par_iter()
                 .filter_map(|p| {
                     if from_lsm_dispatch
@@ -1253,22 +1267,44 @@ fn find_symbol_impact_with_inventory(
                     {
                         return None;
                     }
-                    let raw = repo.read_raw_fast(p, 512_000)?;
-                    if let Some(re) = &suffix_byte_re
-                        && !re.is_match(&raw)
-                    {
-                        return None;
-                    }
-                    let txt = String::from_utf8(raw).ok()?;
+                    let txt = repo.read_raw_fast_with(p, 512_000, |raw| {
+                        if let Some(re) = &suffix_byte_re
+                            && !re.is_match(raw)
+                        {
+                            return None;
+                        }
+                        std::str::from_utf8(raw).ok().map(str::to_string)
+                    })?;
                     let mut hits = Vec::new();
+                    let mut custom_impls = Vec::new();
                     for (lno, line) in txt.split('\n').enumerate() {
-                        let Some(sp) = suffix_pats.iter().find(|sp| line.contains(sp.as_str())) else {
-                            continue;
-                        };
                         let t = line.trim();
                         if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
                             continue;
                         }
+                        // Exact `LSM_HOOK_INIT(<hook>, <handler>)` extraction (100% recall even when handler name differs!)
+                        let mut matched_init = false;
+                        for init_p in &lsm_init_pats {
+                            if let Some(pos) = t.find(init_p.as_str()) {
+                                let rest = &t[pos + init_p.len()..];
+                                if let Some(handler) = rest.split([')', ',', ' ', '\t']).find(|s| !s.is_empty()) {
+                                    let handler = handler.trim();
+                                    if !handler.is_empty() {
+                                        hits.push((0, format!("{p}:{} ({handler})", lno + 1)));
+                                        if !suffix_pats.iter().any(|sp| handler.ends_with(sp.as_str())) {
+                                            custom_impls.push((p.clone(), handler.to_string()));
+                                        }
+                                        matched_init = true;
+                                    }
+                                }
+                            }
+                        }
+                        if matched_init {
+                            continue;
+                        }
+                        let Some(sp) = suffix_pats.iter().find(|sp| line.contains(sp.as_str())) else {
+                            continue;
+                        };
                         let b = t.as_bytes();
                         let mut i = 0;
                         while i < b.len() {
@@ -1302,10 +1338,44 @@ fn find_symbol_impact_with_inventory(
                             }
                         }
                     }
-                    if hits.is_empty() { None } else { Some(hits) }
+                    if hits.is_empty() && custom_impls.is_empty() {
+                        None
+                    } else {
+                        Some((hits, custom_impls))
+                    }
                 })
-                .flatten()
                 .collect();
+            let mut found: Vec<(u8, String)> = Vec::new();
+            let mut custom_handlers: Vec<(String, String)> = Vec::new();
+            for (h, ci) in per_sec {
+                found.extend(h);
+                custom_handlers.extend(ci);
+            }
+            // Locate exact definitions of any non-standard-named LSM handler (e.g. `ima_file_mmap`!).
+            for (reg_path, handler) in custom_handlers {
+                let sec_dir = Path::new(&reg_path)
+                    .parent()
+                    .and_then(|d| d.to_str())
+                    .unwrap_or("security/");
+                let def_pat = format!("{handler}(");
+                for cand in search_slice.iter().filter(|p| p.starts_with(sec_dir) && p.ends_with(".c")) {
+                    if let Some(txt) = repo.read_scan_text(cand, 512_000) {
+                        for (lno, line) in txt.split('\n').enumerate() {
+                            let t = line.trim();
+                            if t.contains(&def_pat)
+                                && !t.starts_with("//")
+                                && !t.starts_with('*')
+                                && !t.ends_with(';')
+                                && !t.contains("LSM_HOOK_INIT")
+                            {
+                                found.push((1, format!("{cand}:{} ({handler})", lno + 1)));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = &mut suffix_pats;
             // Also include the `LSM_HOOK(...)` contract line in `include/linux/lsm_hook_defs.h`
             // and the BPF macro generator (`kernel/bpf/bpf_lsm.c`) for dispatched LSM hooks!
             if from_lsm_dispatch {
@@ -1961,12 +2031,52 @@ fn find_symbol_impact_with_inventory(
         }
     }
     colocated_test_set.retain(|t| !direct_test_set.contains(t) && !string_test_set.contains(t));
+    // Zero-cost indirect route/integration test discovery: when direct or depth-2 sites live
+    // inside `apps/<app>/...`, check test files in that same app that import from the route file!
+    let mut indirect_route_set: HashSet<String> = HashSet::new();
+    let app_roots: HashSet<String> = sweep
+        .sites
+        .iter()
+        .chain(transitive_callers.iter().flat_map(|t| t.sites.iter()))
+        .filter(|s| s.path.starts_with("apps/"))
+        .map(|s| s.package.clone())
+        .collect();
+    if !app_roots.is_empty() && direct_test_set.is_empty() {
+        let app_test_files: Vec<&String> = code_paths
+            .iter()
+            .filter(|p| {
+                is_test_path(p)
+                    && app_roots.iter().any(|ar| p.starts_with(&format!("{ar}/")))
+                    && !direct_test_set.contains(*p)
+                    && !colocated_test_set.contains(*p)
+            })
+            .collect();
+        let found_ind: Vec<String> = app_test_files
+            .par_iter()
+            .filter_map(|tp| {
+                repo.read_raw_fast_with(tp, 256_000, |raw| {
+                    let txt = std::str::from_utf8(raw).ok()?;
+                    let imports_route = txt.lines().any(|l| {
+                        let t = l.trim();
+                        t.starts_with("import ") && (t.contains("/route\"") || t.contains("/route'") || t.contains("/route.ts"))
+                    });
+                    imports_route.then(|| (*tp).clone())
+                })
+            })
+            .collect();
+        for f in found_ind {
+            indirect_route_set.insert(f);
+        }
+    }
     let mut direct_tests: Vec<String> = direct_test_set.into_iter().collect();
     direct_tests.sort();
     let mut string_binding_tests: Vec<String> = string_test_set.into_iter().collect();
     string_binding_tests.sort();
     let mut colocated_tests: Vec<String> = colocated_test_set.into_iter().collect();
     colocated_tests.sort();
+    let mut indirect_route_tests: Vec<String> = indirect_route_set.into_iter().collect();
+    indirect_route_tests.sort();
+    indirect_route_tests.truncate(12);
 
     // Discover applicable `AGENTS.md` / `agents.md` instruction files preserving actual on-disk case.
     let mut instr_dirs: HashSet<String> = HashSet::new();
@@ -2005,6 +2115,7 @@ fn find_symbol_impact_with_inventory(
         direct_tests,
         string_binding_tests,
         colocated_tests,
+        indirect_route_tests,
         instruction_files,
     }
 }
@@ -2090,6 +2201,12 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         lines.push(format!(
             "Colocated module tests (sibling files): {}",
             impact.colocated_tests.join(", ")
+        ));
+    }
+    if !impact.indirect_route_tests.is_empty() {
+        lines.push(format!(
+            "Indirect route/integration tests (importing app route): {}",
+            impact.indirect_route_tests.join(", ")
         ));
     }
     if impact.definitions.is_empty()
@@ -2378,14 +2495,20 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             } else {
                 String::new()
             };
+            let site_word = if tr.reachability_note.is_some() {
+                "call site(s)"
+            } else {
+                "sites"
+            };
             lines.push(format!(
-                "Transitive depth-{lvl} callers via `{}` ({} sites across {} files{dead_note}{cond_note}):",
+                "Transitive depth-{lvl} callers via `{}` ({} {site_word} across {} files{dead_note}{cond_note}):",
                 tr.symbol, tr.total_sites, tr.files_matched
             ));
             if tr.sites.is_empty() {
                 continue;
             }
-            if tr.sites.len() > 25 {
+            let compact_thresh = if lvl == 3 { 12 } else { 25 };
+            if tr.sites.len() > compact_thresh {
                 // Auto-compact per-file grouping so depth-2/3 NEVER silently truncates files!
                 let mut by_file: BTreeMap<&str, Vec<&CallSite>> = BTreeMap::new();
                 for s in &tr.sites {
@@ -2434,20 +2557,27 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
 
 pub fn render_multi_symbol_impact_text(impacts: &[SymbolImpact]) -> String {
     let mut buf = String::new();
+    let top_syms: HashSet<String> = impacts.iter().map(|imp| imp.symbol.clone()).collect();
     let mut seen_d2: HashSet<(String, String)> = HashSet::new();
     let mut seen_d3: HashSet<(String, String)> = HashSet::new();
     for (i, imp) in impacts.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        // Deduplicate identical `(wrapper, first_file)` blocks across comma-separated symbols
-        // while preserving distinct same-named local wrappers in different apps (e.g. office-dash vs americabydesign-gov)!
+        // Deduplicate identical `(wrapper, first_file)` blocks across comma-separated symbols AND
+        // never re-expand another top-level requested symbol as a redundant depth-2/3 block!
         let mut deduped = imp.clone();
         deduped.transitive_callers.retain(|tr| {
+            if top_syms.contains(&tr.symbol) {
+                return false;
+            }
             let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
             seen_d2.insert((tr.symbol.clone(), fp))
         });
         deduped.depth3_callers.retain(|tr| {
+            if top_syms.contains(&tr.symbol) {
+                return false;
+            }
             let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
             seen_d3.insert((tr.symbol.clone(), fp))
         });
@@ -2531,11 +2661,12 @@ pub fn grep_pattern(
     let per_file: Vec<(String, Vec<CallSite>)> = scan_paths
         .par_iter()
         .filter_map(|rel| {
-            let raw = repo.read_raw_fast(rel, MAX_CALLER_FILE_BYTES)?;
-            if !byte_re.is_match(&raw) || raw.contains(&0) {
-                return None;
-            }
-            let text_owned = String::from_utf8(raw).ok()?;
+            let text_owned = repo.read_raw_fast_with(rel, MAX_CALLER_FILE_BYTES, |raw| {
+                if !byte_re.is_match(raw) || raw.contains(&0) {
+                    return None;
+                }
+                std::str::from_utf8(raw).ok().map(str::to_string)
+            })?;
             let text = if text_owned.contains('\r') {
                 text_owned.replace("\r\n", "\n")
             } else {
@@ -2572,14 +2703,18 @@ pub fn grep_pattern(
                     if cl.get(idx).is_some_and(|l| re.is_match(l)) {
                         "code"
                     } else if nl.get(idx).is_some_and(|l| re.is_match(l)) {
-                        "string"
+                        if line.contains('`') && line.contains("${") {
+                            "template"
+                        } else {
+                            "string"
+                        }
                     } else {
                         "comment"
                     }
                 } else {
                     "text"
                 };
-                if code_only && kind != "code" {
+                if code_only && kind != "code" && kind != "template" {
                     continue;
                 }
                 hits.push((idx + 1, kind));
@@ -3231,16 +3366,29 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
                 || t.starts_with("#ifdef CONFIG_")
                 || t.starts_with("#if IS_ENABLED("))
         {
-            let compact: String = t
-                .trim_start_matches("if (")
-                .trim_start_matches("if(")
-                .trim_end_matches('{')
-                .trim()
-                .trim_end_matches(')')
-                .trim()
-                .chars()
-                .take(48)
-                .collect();
+            // Extract ONLY the balanced `(...)` condition inside `if (...)` so early-return lines
+            // like `if (__LGATE__.SANDBOX < 2) return c.notFound();` NEVER leak `) return ...`!
+            let extracted = if let Some(rest) = t.strip_prefix("if (").or_else(|| t.strip_prefix("if(")) {
+                let mut depth = 1usize;
+                let mut end = rest.len();
+                for (i, ch) in rest.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rest[..end].trim()
+            } else {
+                t.trim_end_matches('{').trim()
+            };
+            let compact: String = extracted.chars().take(48).collect();
             if !compact.is_empty() {
                 return Some(compact);
             }

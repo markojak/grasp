@@ -113,6 +113,9 @@ struct PolicyArgs {
     /// Skip paths matching a root-relative gitignore pattern (repeatable)
     #[arg(long = "exclude", value_name = "PATTERN")]
     exclude: Vec<String>,
+    /// Include or exclude files matching a glob pattern, like ripgrep `-g` (repeatable; prefix `!` to exclude, e.g. `-g '*.ts' -g '!*.test.*'`)
+    #[arg(short = 'g', long = "glob", value_name = "GLOB")]
+    globs: Vec<String>,
 }
 
 impl PolicyArgs {
@@ -142,6 +145,7 @@ impl PolicyArgs {
             include_dependencies: self.include_dependencies,
             include_sensitive: self.include_sensitive,
             exclude,
+            globs: self.globs,
         })
     }
 }
