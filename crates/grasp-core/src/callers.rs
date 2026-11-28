@@ -2924,7 +2924,7 @@ fn should_start_single_quote(bytes: &[u8], i: usize, is_python: bool) -> bool {
 }
 
 fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
-    let lo = line_no.saturating_sub(6);
+    let lo = line_no.saturating_sub(9);
     let hi = line_no.min(raw_lines.len());
     for l in raw_lines[lo..hi].iter().rev() {
         let t = l.trim();
@@ -2938,6 +2938,7 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
             let compact: String = t
                 .trim_start_matches("if (")
                 .trim_end_matches('{')
+                .trim()
                 .trim_end_matches(')')
                 .trim()
                 .chars()
