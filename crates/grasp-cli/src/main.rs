@@ -363,19 +363,22 @@ enum Commands {
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Show full definition body, 100% of AST/comment-filtered call sites + string bindings, tests, and AGENTS.md for a symbol (0 model calls)
+    /// Show full definition body, 100% of AST/comment-filtered call sites + string bindings, tests, and AGENTS.md for one or more comma-separated symbols (0 model calls)
     #[command(visible_alias = "def")]
     Impact {
-        /// Exact symbol identifier to inspect (e.g. `verifyTurnstile`, `receive_fd`)
+        /// Symbol identifier(s) to inspect, comma-separated (e.g. `verifyTurnstile` or `receive_fd,receive_fd_replace`)
         symbol: String,
         /// Target repository directory (defaults to current working directory)
         root: Option<PathBuf>,
-        /// Maximum call sites to print (0 = unlimited)
+        /// Maximum call sites to print per symbol (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_sites: usize,
         /// Call-graph depth (1 = direct sites, 2 = also expand enclosing wrapper callers)
         #[arg(long, default_value_t = 1)]
         depth: usize,
+        /// Optional accompanying regex pattern to also sweep across text/template/JSON files (e.g. `--grep 'cf-turnstile-response'`)
+        #[arg(long = "grep", value_name = "PATTERN")]
+        grep_pat: Option<String>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
@@ -620,6 +623,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 root,
                 max_sites,
                 depth,
+                grep_pat,
                 format,
                 policy,
             } => {
@@ -627,14 +631,60 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let fs_policy = policy.into_policy()?;
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
-                let impact =
-                    grasp_core::callers::find_symbol_impact_depth(&repo, &symbol, max_sites, depth);
+                let syms: Vec<&str> = symbol
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let impacts: Vec<grasp_core::callers::SymbolImpact> = syms
+                    .iter()
+                    .map(|s| grasp_core::callers::find_symbol_impact_depth(&repo, s, max_sites, depth))
+                    .collect();
+                let extra_grep = match grep_pat {
+                    Some(pat) => Some(
+                        grasp_core::callers::grep_pattern(&repo, &pat, false, false, 120)
+                            .map_err(|e| anyhow!("invalid --grep pattern `{pat}`: {e}"))?,
+                    ),
+                    None => None,
+                };
                 let out = match format {
-                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&impact)?),
-                    OutputFormat::Grep => {
-                        grasp_core::callers::render_caller_sweep_grep(&impact.sweep)
+                    OutputFormat::Json => {
+                        if impacts.len() == 1 && extra_grep.is_none() {
+                            format!("{}\n", serde_json::to_string_pretty(&impacts[0])?)
+                        } else {
+                            format!(
+                                "{}\n",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "impacts": impacts,
+                                    "grep": extra_grep,
+                                }))?
+                            )
+                        }
                     }
-                    OutputFormat::Text => grasp_core::callers::render_symbol_impact_text(&impact),
+                    OutputFormat::Grep => {
+                        let mut buf = String::new();
+                        for imp in &impacts {
+                            buf.push_str(&grasp_core::callers::render_caller_sweep_grep(&imp.sweep));
+                        }
+                        if let Some(g) = &extra_grep {
+                            buf.push_str(&grasp_core::callers::render_grep_result_compact(g));
+                        }
+                        buf
+                    }
+                    OutputFormat::Text => {
+                        let mut buf = String::new();
+                        for (i, imp) in impacts.iter().enumerate() {
+                            if i > 0 {
+                                buf.push('\n');
+                            }
+                            buf.push_str(&grasp_core::callers::render_symbol_impact_text(imp));
+                        }
+                        if let Some(g) = &extra_grep {
+                            buf.push('\n');
+                            buf.push_str(&grasp_core::callers::render_grep_result_text(g));
+                        }
+                        buf
+                    }
                 };
                 write_stdout_clean(&out)?;
                 Ok(ExitCode::SUCCESS)

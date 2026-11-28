@@ -9,16 +9,17 @@ Unified semantic code retrieval + instant AST-enriched symbol impact, caller, an
 
 ## Instant Zero-Model-Call Commands (`~100 ms–1 s` even on 97k-file repos)
 
-1. **Full symbol definition + 100% callers + string-literal bindings + tests + `AGENTS.md`:**
+1. **Full symbol definition + 100% callers + string-literal bindings + tests + `AGENTS.md` (supports comma-separated symbols & `--grep` in ONE command!):**
    ```sh
-   grasp impact verifyTurnstile .              # alias: `grasp def verifyTurnstile .`
-   grasp impact verifyTurnstile . --depth 2    # also expands 2nd-order wrapper callers!
-   grasp callers receive_fd .                  # 100% code sites + string-literal bindings + filtered comment count
-   grasp callers receive_fd . --format grep    # compact `path:line: [enclosing] (kind): snippet`
+   grasp impact verifyTurnstile . --depth 2 --grep 'cf-turnstile-response'   # full refactor audit in 1 call!
+   grasp impact receive_fd,receive_fd_replace .                              # audit multiple symbols in 1 call!
+   grasp def verifyTurnstile .                                               # alias for `impact`
+   grasp callers receive_fd .                                                # 100% code sites + string-literal bindings
+   grasp callers receive_fd . --format grep                                  # compact `path:line: [enclosing] (kind): snippet`
    ```
-2. **AST-enriched regex search (enclosing function + code/string/comment tags + package counts + `AGENTS.md`):**
+2. **AST-enriched regex search across code, configs, JSON, `.hbs` templates, `.env.example`, and optional `--docs`:**
    ```sh
-   grasp grep "turnstile\s*:" .                # searches code + config; add `--docs` for docs, `--code-only` to strip comments/strings
+   grasp grep "turnstile\s*:" .                # enclosing function + code/string/comment tags + package counts + AGENTS.md
    grasp grep "EnvValidationError" . --format grep
    ```
 3. **Repository scouting:**
