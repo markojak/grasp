@@ -1730,7 +1730,9 @@ where
                         Some("source_inspection_limit"),
                     )]);
                 }
-                let max_groups = if strategy == RetrievalStrategy::Hybrid {
+                let max_groups = if options.fast {
+                    Some(1)
+                } else if strategy == RetrievalStrategy::Hybrid {
                     Some(if rank < 4 { 4 } else { 2 })
                 } else {
                     None

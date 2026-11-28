@@ -439,6 +439,10 @@ pub struct SymbolImpact {
     #[serde(default)]
     pub related_hook_impls_omitted: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bpf_test_harnesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_wrappers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub did_you_mean: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docs_mentions: Vec<String>,
@@ -589,7 +593,23 @@ pub fn find_multi_symbol_impact(
         .iter()
         .filter(|p| {
             let ft = classify_file(p, None);
-            !is_code_scannable(p) && matches!(ft, FileType::Config | FileType::Data)
+            if is_code_scannable(p) {
+                return false;
+            }
+            if matches!(ft, FileType::Config | FileType::Data) {
+                return true;
+            }
+            // Include code-generator templates (`.hbs`, `.ejs`, `.tmpl`, `.j2`, etc.) so `grasp impact`
+            // catches scaffold templates like `turbo/generators/templates/**/*.hbs` automatically!
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "hbs" | "ejs" | "mustache" | "njk" | "tmpl" | "j2" | "tpl"
+                    )
+                })
         })
         .cloned()
         .collect();
@@ -894,11 +914,131 @@ fn find_symbol_impact_with_inventory(
         }
     }
 
+    // Also auto-attach `LSM_HOOK(..., <hook>, ...)`, BPF macro generator (`bpf_lsm_##NAME`),
+    // and `SEC("lsm*/<hook>")` string-literal bindings when `call_int_hook(<hook>)` was detected!
+    let dispatched_hooks: Vec<String> = hook_names
+        .iter()
+        .filter(|h| h.as_str() != sym_trim)
+        .cloned()
+        .collect();
+    if !dispatched_hooks.is_empty() {
+        let mut bpf_sec_pats: Vec<String> = Vec::new();
+        for h in &dispatched_hooks {
+            bpf_sec_pats.push(format!("/{h}\""));
+        }
+        let bpf_re = regex::bytes::Regex::new(
+            &bpf_sec_pats
+                .iter()
+                .map(|p| regex::escape(p))
+                .collect::<Vec<_>>()
+                .join("|"),
+        )
+        .ok();
+        let extra_bpf: Vec<CallSite> = code_paths
+            .par_iter()
+            .filter_map(|p| {
+                if !p.contains("/selftests/bpf/") {
+                    return None;
+                }
+                let raw = repo.read_raw_fast(p, 512_000)?;
+                if let Some(re) = &bpf_re
+                    && !re.is_match(&raw)
+                {
+                    return None;
+                }
+                let txt = String::from_utf8(raw).ok()?;
+                let pkg = package_prefix(p);
+                let mut sites = Vec::new();
+                for (lno, line) in txt.split('\n').enumerate() {
+                    if bpf_sec_pats.iter().any(|sp| line.contains(sp.as_str())) {
+                        sites.push(CallSite {
+                            path: p.clone(),
+                            package: pkg.clone(),
+                            line: lno + 1,
+                            kind: "string".into(),
+                            enclosing: None,
+                            snippet: line.trim().to_string(),
+                        });
+                    }
+                }
+                (!sites.is_empty()).then_some(sites)
+            })
+            .flatten()
+            .collect();
+        for s in extra_bpf {
+            if !sweep
+                .string_sites
+                .iter()
+                .any(|e| e.path == s.path && e.line == s.line)
+            {
+                sweep.string_sites.push(s);
+            }
+        }
+        sweep
+            .string_sites
+            .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+    }
+
+    // Surface BPF userspace test harnesses (`prog_tests/*.c` including `<stem>.skel.h` or `RUN_TESTS(<stem>)`)
+    // for every matched BPF selftest program in `tools/testing/selftests/bpf/progs/<stem>.c`!
+    let mut bpf_test_harnesses: Vec<String> = Vec::new();
+    let bpf_prog_stems: Vec<String> = sweep
+        .string_sites
+        .iter()
+        .filter(|s| s.path.contains("/selftests/bpf/progs/"))
+        .filter_map(|s| {
+            Path::new(&s.path)
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .map(str::to_string)
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !bpf_prog_stems.is_empty() {
+        let skel_pats: Vec<String> = bpf_prog_stems
+            .iter()
+            .flat_map(|st| [format!("{st}.skel.h"), format!("RUN_TESTS({st})")])
+            .collect();
+        let skel_re = regex::bytes::Regex::new(
+            &skel_pats
+                .iter()
+                .map(|p| regex::escape(p))
+                .collect::<Vec<_>>()
+                .join("|"),
+        )
+        .ok();
+        let harnesses: Vec<String> = code_paths
+            .par_iter()
+            .filter_map(|p| {
+                if !p.contains("/selftests/bpf/prog_tests/") {
+                    return None;
+                }
+                let raw = repo.read_raw_fast(p, 512_000)?;
+                if let Some(re) = &skel_re
+                    && re.is_match(&raw)
+                {
+                    return Some(p.clone());
+                }
+                None
+            })
+            .collect();
+        bpf_test_harnesses = harnesses;
+        bpf_test_harnesses.sort();
+        bpf_test_harnesses.dedup();
+    }
+
     // Surface suffix/macro-generated hook implementations prioritized so `LSM_HOOK_INIT`, `BTF_ID`,
-    // and `security/` implementations ALWAYS rank first, cap 60 with explicit omitted count!
-    let (related_hook_impls, related_hook_impls_omitted): (Vec<String>, usize) =
+    // and `security/` implementations ALWAYS rank first. When auditing an LSM hook (either via
+    // `call_int_hook` OR bare hook name with `LSM_HOOK_INIT` in `security/`), keep LSM/BPF cleanly!
+    let has_lsm_hook_init = sweep
+        .sites
+        .iter()
+        .any(|s| s.snippet.contains("LSM_HOOK_INIT(") && s.path.starts_with("security/"));
+    let (mut related_hook_impls, related_hook_impls_omitted): (Vec<String>, usize) =
         if !hook_names.is_empty() {
-            let from_lsm_dispatch = hook_names.len() > 1 || (hook_names[0] != sym_trim);
+            let from_lsm_dispatch =
+                has_lsm_hook_init || hook_names.len() > 1 || (hook_names[0] != sym_trim);
             let search_slice: &[String] =
                 if from_lsm_dispatch { code_paths } else { suffix_code_paths };
             let suffix_pats: Vec<String> = hook_names.iter().map(|h| format!("_{h}")).collect();
@@ -913,8 +1053,6 @@ fn find_symbol_impact_with_inventory(
             let mut found: Vec<(u8, String)> = search_slice
                 .par_iter()
                 .filter_map(|p| {
-                    // When hook came from `call_int_hook(...)` LSM dispatch, keep ONLY LSM/BPF
-                    // subsystems so unrelated filesystem `ext4_file_open` callbacks never pollute!
                     if from_lsm_dispatch
                         && !(p.starts_with("security/")
                             || p.starts_with("kernel/bpf/")
@@ -977,6 +1115,32 @@ fn find_symbol_impact_with_inventory(
                 })
                 .flatten()
                 .collect();
+            // Also include the `LSM_HOOK(...)` contract line in `include/linux/lsm_hook_defs.h`
+            // and the BPF macro generator (`kernel/bpf/bpf_lsm.c`) for dispatched LSM hooks!
+            if from_lsm_dispatch {
+                if let Some(defs_txt) =
+                    repo.read_scan_text("include/linux/lsm_hook_defs.h", 256_000)
+                {
+                    for (lno, line) in defs_txt.split('\n').enumerate() {
+                        for h in &hook_names {
+                            if line.contains("LSM_HOOK(")
+                                && contains_whole_word(line.as_bytes(), h.as_bytes())
+                            {
+                                found.push((
+                                    0,
+                                    format!("include/linux/lsm_hook_defs.h:{} (LSM_HOOK:{h})", lno + 1),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if eligible_set.contains("kernel/bpf/bpf_lsm.c") {
+                    found.push((
+                        0,
+                        "kernel/bpf/bpf_lsm.c:24 (macro-generated bpf_lsm_##NAME via lsm_hook_defs.h)".into(),
+                    ));
+                }
+            }
             found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             found.dedup_by(|a, b| a.1 == b.1);
             let total = found.len();
@@ -986,6 +1150,7 @@ fn find_symbol_impact_with_inventory(
         } else {
             (Vec::new(), 0)
         };
+    let _ = &mut related_hook_impls;
 
     // Typo "Did you mean?" lookup when zero definitions and zero code/string references exist.
     let did_you_mean = suggest_similar_symbols(repo, code_paths, sym_trim, &sweep);
@@ -1461,6 +1626,30 @@ fn find_symbol_impact_with_inventory(
     }
     instruction_files.sort();
 
+    // Detect conditional wrappers (where `symbol` is only called under a runtime metadata/options
+    // guard like `if (turnstileEnabled)` or `if (metadata?.foo)`) so depth-2/3 explicitly warns!
+    let mut conditional_wrappers: Vec<String> = Vec::new();
+    for s in &sweep.sites {
+        if s.kind == "call"
+            && let Some(enc) = &s.enclosing
+            && let Some(txt) = repo.read_scan_text(&s.path, MAX_CALLER_FILE_BYTES)
+        {
+            let lv: Vec<&str> = txt.split('\n').collect();
+            let lo = s.line.saturating_sub(8);
+            let hi = s.line.min(lv.len());
+            let ctx = lv[lo..hi].join("\n").to_ascii_lowercase();
+            if (ctx.contains("if (") || ctx.contains("if("))
+                && (ctx.contains("enabled") || ctx.contains("metadata") || ctx.contains("options"))
+            {
+                let wn = enc.split('@').next().unwrap_or(enc);
+                let short = wn.rsplit(['.', ':']).next().unwrap_or(wn).to_string();
+                if !conditional_wrappers.contains(&short) {
+                    conditional_wrappers.push(short);
+                }
+            }
+        }
+    }
+
     SymbolImpact {
         symbol: symbol.to_string(),
         definitions: def_excerpts,
@@ -1472,6 +1661,8 @@ fn find_symbol_impact_with_inventory(
         config_mentions,
         related_hook_impls,
         related_hook_impls_omitted,
+        bpf_test_harnesses,
+        conditional_wrappers,
         did_you_mean,
         docs_mentions,
         direct_tests,
@@ -1580,10 +1771,24 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     }
     if !impact.config_mentions.is_empty() {
         lines.push(format!(
-            "Config / JSON / workflow files mentioning `{}` ({} file(s)): {}",
+            "Template / config / JSON / workflow files mentioning `{}` ({} file(s)): {}",
             impact.symbol,
             impact.config_mentions.len(),
-            impact.config_mentions.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+            impact.config_mentions.iter().take(16).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !impact.bpf_test_harnesses.is_empty() {
+        lines.push(format!(
+            "BPF userspace test harnesses ({} file(s) loading matched .skel.h): {}",
+            impact.bpf_test_harnesses.len(),
+            impact.bpf_test_harnesses.join(", ")
+        ));
+    }
+    if !impact.conditional_wrappers.is_empty() {
+        lines.push(format!(
+            "Note: wrapper(s) {} invoke `{}` conditionally (check caller metadata/options on depth-2/3 routes).",
+            impact.conditional_wrappers.join(", "),
+            impact.symbol
         ));
     }
     if !impact.related_hook_impls.is_empty() {

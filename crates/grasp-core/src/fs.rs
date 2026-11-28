@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rayon::prelude::*;
 
@@ -153,11 +153,6 @@ struct CachedSnapshot {
     bytes: usize,
 }
 
-struct RuleCacheEntry {
-    identity: FileIdentity,
-    matcher: Arc<Gitignore>,
-}
-
 /// Invocation-scoped filesystem reader enforcing ignore rules, eligibility policy,
 /// secret/binary screening, and inode-level freshness guarantees.
 pub struct RepoFilesystem {
@@ -166,7 +161,10 @@ pub struct RepoFilesystem {
     exclude_matcher: Option<Gitignore>,
     protected_paths: Vec<PathBuf>,
     cancelled: Arc<AtomicBool>,
-    rule_cache: Mutex<HashMap<PathBuf, RuleCacheEntry>>,
+    /// RwLock cache mapping `.gitignore`/`.ignore` path -> `Some(matcher)` or `None` (negative hit),
+    /// eliminating lock contention and 50k+ redundant `lstat` syscalls during parallel walks.
+    rule_cache: RwLock<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
+    git_dir_cache: RwLock<HashMap<PathBuf, bool>>,
     snapshots: Mutex<(HashMap<String, CachedSnapshot>, VecDeque<String>, usize)>,
 }
 
@@ -212,7 +210,8 @@ impl RepoFilesystem {
             exclude_matcher,
             protected_paths,
             cancelled,
-            rule_cache: Mutex::new(HashMap::new()),
+            rule_cache: RwLock::new(HashMap::new()),
+            git_dir_cache: RwLock::new(HashMap::new()),
             snapshots: Mutex::new((HashMap::new(), VecDeque::new(), 0)),
         })
     }
@@ -290,32 +289,48 @@ impl RepoFilesystem {
 
     fn load_ignore_file(&self, dir: &Path, filename: &str) -> Option<Arc<Gitignore>> {
         let path = dir.join(filename);
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > 1024 * 1024 {
+        if let Ok(cache) = self.rule_cache.read()
+            && let Some(cached) = cache.get(&path)
+        {
+            return cached.clone();
+        }
+        let ok_file = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024);
+        if !ok_file {
+            if let Ok(mut cache) = self.rule_cache.write() {
+                if cache.len() > 16_384 {
+                    cache.clear();
+                }
+                cache.insert(path, None);
+            }
             return None;
         }
-        let id = FileIdentity::from_meta(&meta);
-        if let Ok(cache) = self.rule_cache.lock()
-            && let Some(entry) = cache.get(&path)
-                && entry.identity == id {
-                    return Some(entry.matcher.clone());
-                }
         let mut builder = GitignoreBuilder::new(dir);
         let _ = builder.add(&path);
         let matcher = Arc::new(builder.build().ok()?);
-        if let Ok(mut cache) = self.rule_cache.lock() {
-            if cache.len() > 256 {
+        if let Ok(mut cache) = self.rule_cache.write() {
+            if cache.len() > 16_384 {
                 cache.clear();
             }
-            cache.insert(
-                path,
-                RuleCacheEntry {
-                    identity: id,
-                    matcher: matcher.clone(),
-                },
-            );
+            cache.insert(path, Some(matcher.clone()));
         }
         Some(matcher)
+    }
+
+    fn has_nested_git_dir(&self, dir: &Path) -> bool {
+        if let Ok(cache) = self.git_dir_cache.read()
+            && let Some(&present) = cache.get(dir)
+        {
+            return present;
+        }
+        let present = dir.join(".git").exists();
+        if let Ok(mut cache) = self.git_dir_cache.write() {
+            if cache.len() > 16_384 {
+                cache.clear();
+            }
+            cache.insert(dir.to_path_buf(), present);
+        }
+        present
     }
 
     /// Collect active `.gitignore` and `.ignore` matchers from `root` down through `dir`.
@@ -335,7 +350,7 @@ impl RepoFilesystem {
         let mut git_matchers: Vec<Arc<Gitignore>> = Vec::new();
         let mut ignore_matchers: Vec<Arc<Gitignore>> = Vec::new();
         for (i, d) in dirs.iter().enumerate() {
-            if i > 0 && d.join(".git").exists() {
+            if i > 0 && self.has_nested_git_dir(d) {
                 git_matchers.clear();
             }
             if let Some(g) = self.load_ignore_file(d, ".gitignore") {
@@ -375,6 +390,7 @@ impl RepoFilesystem {
         if !self.policy.hidden
             && name.starts_with('.')
             && name != ".github"
+            && name != ".agents"
             && !Self::is_public_dot_config(name)
         {
             return Err("hidden");
