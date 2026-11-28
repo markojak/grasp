@@ -2609,7 +2609,7 @@ fn promote_intra_file_call_graph(
     // Pass A (up to 2 hops): promote substantive directly-called helper functions (>= 8 lines)
     // inside kept excerpts without outranking the file's primary entry points.
     for hop in 0..2 {
-        let mut hop_hits: Vec<(String, usize, usize, usize)> = Vec::new();
+        let mut hop_hits: Vec<(String, usize, usize, bool, usize)> = Vec::new();
         for (name, &(s, e)) in &decls {
             if overlaps_existing(&fe.excerpts, s, e)
                 || promoted.iter().any(|p| p.0 == *name || (p.1 <= e && p.2 >= s))
@@ -2634,8 +2634,8 @@ fn promote_intra_file_call_graph(
             let count = intra_cnt + peer_cnt;
             if count > 0 {
                 // On hop 1 or single-call helpers, require at least one query-term/stem match
-                // so unrelated utility helpers aren't dragged in; functions called >= 2 times
-                // across same-file or sibling-file excerpts are core shared helpers.
+                // so unrelated utility helpers aren't dragged in; prioritize helpers matching
+                // query terms ahead of generic plumbing when choosing top callees.
                 let lo = s.saturating_sub(1).min(file_lines.len());
                 let hi = e.min(file_lines.len());
                 let body_low = file_lines[lo..hi].join("\n").to_lowercase();
@@ -2651,13 +2651,17 @@ fn promote_intra_file_call_graph(
                     body_low.contains(&qt.term) || (stem.len() >= 5 && body_low.contains(stem))
                 });
                 if count >= 2 || (hop == 0 && matches_q) {
-                    hop_hits.push((name.clone(), s, e, count));
+                    hop_hits.push((name.clone(), s, e, matches_q, count));
                 }
             }
         }
-        hop_hits.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
-        let cap = if hop == 0 { 3 } else { 1 };
-        for (name, s, e, _) in hop_hits.into_iter().take(cap) {
+        hop_hits.sort_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let cap = if hop == 0 { 4 } else { 1 };
+        for (name, s, e, _, _) in hop_hits.into_iter().take(cap) {
             let lo = s.saturating_sub(1).min(file_lines.len());
             let hi = e.min(file_lines.len());
             active_text.push('\n');

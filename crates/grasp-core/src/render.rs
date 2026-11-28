@@ -2,7 +2,7 @@ use crate::hybrid::{extract_weighted_terms, QueryTerm};
 use crate::retrieve::NAVIGATION_BYTE_BUDGET;
 use crate::types::{InventoryResult, ReadingLead, RetrievalResult, RetrievalStatus};
 
-pub const DEFAULT_MAX_SOURCE_BYTES: usize = 22_000;
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 26_000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256_000;
 const MAX_RENDERED_EXCERPT_LINES: usize = 72;
 const HIGH_SCORE_EXCERPT_LINES: usize = 175;
@@ -849,7 +849,7 @@ pub fn render_result_text(
             .collect();
         if !with_leads.is_empty() {
             lines.push(String::new());
-            lines.push("Declaration locations:".into());
+            lines.push("Relevant declaration locations (not exhaustive):".into());
             for (file, _, omitted) in with_leads {
                 lines.push(format!("- {}", quote(&file.path)));
                 let mut ordered_leads: Vec<&ReadingLead> = file.leads.iter().collect();
