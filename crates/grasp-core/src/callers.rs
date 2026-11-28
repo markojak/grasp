@@ -390,6 +390,10 @@ pub struct SymbolImpact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexports: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_hook_impls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docs_mentions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_tests: Vec<String>,
@@ -487,6 +491,14 @@ pub fn find_symbol_impact_opts(
         .filter(|p| classify_file(p, None) == FileType::Docs)
         .cloned()
         .collect();
+    let config_paths: Vec<String> = all_paths
+        .iter()
+        .filter(|p| {
+            let ft = classify_file(p, None);
+            !is_code_scannable(p) && matches!(ft, FileType::Config | FileType::Data)
+        })
+        .cloned()
+        .collect();
     let code_paths: Vec<String> = all_paths
         .into_iter()
         .filter(|p| is_code_scannable(p))
@@ -495,14 +507,92 @@ pub fn find_symbol_impact_opts(
     let mut sweep = find_callers_in_paths(repo, &code_paths, scanned, symbol, max_sites);
     sweep.non_code_files_skipped = total_paths.saturating_sub(scanned);
 
-    // Quick parallel check for documentation files mentioning `symbol` (e.g. `docs/deploys.md`).
-    let mut docs_mentions: Vec<String> = if !symbol.trim().is_empty() && !doc_paths.is_empty() {
-        let sym_b = symbol.trim().as_bytes();
+    // Quick parallel check for non-code config/JSON/workflow files (e.g. `turbo.json`, `.gitward.json`,
+    // `.github/workflows/*.yml`) and documentation files mentioning `symbol`.
+    let sym_trim = symbol.trim();
+    let mut config_mentions: Vec<String> = if !sym_trim.is_empty() && !config_paths.is_empty() {
+        let sym_b = sym_trim.as_bytes();
+        config_paths
+            .par_iter()
+            .filter_map(|p| {
+                let txt = repo.read_scan_text(p, 512_000)?;
+                if txt.contains(sym_trim) && contains_whole_word(txt.as_bytes(), sym_b) {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    config_mentions.sort();
+
+    // Surface suffix/macro-generated hook implementations (e.g. `selinux_inode_unlink`,
+    // `smack_inode_unlink`, `bpf_lsm_inode_unlink` when auditing `inode_unlink`) in parallel!
+    let mut related_hook_impls: Vec<String> = if sym_trim.len() >= 6 && sym_trim.contains('_') {
+        let suffix_pat = format!("_{sym_trim}");
+        let mut found: Vec<String> = code_paths
+            .par_iter()
+            .filter_map(|p| {
+                let txt = repo.read_scan_text(p, 512_000)?;
+                if !txt.contains(&suffix_pat) {
+                    return None;
+                }
+                let mut hits = Vec::new();
+                for (lno, line) in txt.split('\n').enumerate() {
+                    if !line.contains(&suffix_pat) {
+                        continue;
+                    }
+                    let t = line.trim();
+                    if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+                        continue;
+                    }
+                    // Extract compound identifiers ending in `_{sym_trim}` on definition/BTF lines
+                    let b = t.as_bytes();
+                    let mut i = 0;
+                    while i < b.len() {
+                        if is_ident_start(b[i]) {
+                            let st = i;
+                            i += 1;
+                            while i < b.len() && is_ident_continue(b[i]) {
+                                i += 1;
+                            }
+                            let tok = &t[st..i];
+                            if tok.len() > suffix_pat.len()
+                                && tok.ends_with(&suffix_pat)
+                                && (t.contains(&format!("{tok}("))
+                                    || t.contains("BTF_ID")
+                                    || t.contains("LSM_HOOK"))
+                            {
+                                hits.push(format!("{p}:{} ({tok})", lno + 1));
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if hits.is_empty() { None } else { Some(hits) }
+            })
+            .flatten()
+            .collect();
+        found.sort();
+        found.dedup();
+        found.truncate(20);
+        found
+    } else {
+        Vec::new()
+    };
+    let _ = &mut related_hook_impls;
+
+    let mut docs_mentions: Vec<String> = if !sym_trim.is_empty() && !doc_paths.is_empty() {
+        let sym_b = sym_trim.as_bytes();
         doc_paths
             .par_iter()
             .filter_map(|p| {
                 let txt = repo.read_scan_text(p, 512_000)?;
-                if txt.contains(symbol.trim()) && contains_whole_word(txt.as_bytes(), sym_b) {
+                if txt.contains(sym_trim) && contains_whole_word(txt.as_bytes(), sym_b) {
                     Some(p.clone())
                 } else {
                     None
@@ -515,13 +605,14 @@ pub fn find_symbol_impact_opts(
     docs_mentions.sort();
 
     // Optional depth-2 transitive callers: expand up to 12 genuine non-generic wrapper
-    // functions OR constant wrappers (e.g. `const pilotEnv = ...`), bridging through private
-    // same-file helpers (e.g. `signInternalRequest -> post() -> startExperimentRun`) and
-    // excluding struct field accesses (`kind == "field"`).
+    // functions OR constant wrappers, recording each wrapper's origin package so unrelated
+    // same-named functions in other app packages (e.g. `apps/dga`'s `chatHandler` vs
+    // `apps/explore`'s `chatHandler`) are NEVER falsely merged!
     let mut transitive_callers = Vec::new();
     let mut unexpanded_wrappers = Vec::new();
     if depth >= 2 {
-        let mut all_wrappers: Vec<String> = Vec::new();
+        // Track `(wrapper_name, origin_pkg, origin_path)` for package-scoped disambiguation.
+        let mut all_wrappers: Vec<(String, String, String)> = Vec::new();
         for s in &sweep.sites {
             if s.kind != "call" && s.kind != "reference" {
                 continue;
@@ -551,13 +642,12 @@ pub fn find_symbol_impact_opts(
                         || s.path.ends_with(".h")
                         || s.path.ends_with(".rs"));
                 if is_distinctive {
-                    if !all_wrappers.iter().any(|w| w == short) {
-                        all_wrappers.push(short.to_string());
+                    if !all_wrappers.iter().any(|w| w.0 == short) {
+                        all_wrappers.push((short.to_string(), s.package.clone(), s.path.clone()));
                     }
                 } else if short.len() >= 3 && short != symbol {
-                    // Intra-file private helper bridge (e.g. private `post()` calling `signInternalRequest`,
-                    // itself called by exported `startExperimentRun` & `cancelExperimentRun` in the same file!).
-                    if let Some(ftxt) = repo.read_scan_text(&s.path, MAX_CALLER_FILE_BYTES) {
+                    // Intra-file private helper bridge (`signInternalRequest -> post() -> startExperimentRun`).
+                    if let Some(_ftxt) = repo.read_scan_text(&s.path, MAX_CALLER_FILE_BYTES) {
                         let f_sw = find_callers_in_paths(
                             repo,
                             std::slice::from_ref(&s.path),
@@ -575,20 +665,27 @@ pub fn find_symbol_impact_opts(
                                     && oshort != short
                                     && oshort != symbol
                                     && !is_generic_local_name(oshort)
-                                    && !all_wrappers.iter().any(|w| w == oshort)
+                                    && !all_wrappers.iter().any(|w| w.0 == oshort)
                                 {
-                                    all_wrappers.push(oshort.to_string());
+                                    all_wrappers.push((
+                                        oshort.to_string(),
+                                        s.package.clone(),
+                                        s.path.clone(),
+                                    ));
                                 }
                             }
                         }
-                        let _ = ftxt;
                     }
                 }
             }
         }
         const MAX_EXPANDED_WRAPPERS: usize = 12;
         if all_wrappers.len() > MAX_EXPANDED_WRAPPERS {
-            unexpanded_wrappers = all_wrappers.split_off(MAX_EXPANDED_WRAPPERS);
+            unexpanded_wrappers = all_wrappers
+                .split_off(MAX_EXPANDED_WRAPPERS)
+                .into_iter()
+                .map(|(w, _, _)| w)
+                .collect();
         }
         // Single parallel pass across `code_paths` for all wrappers simultaneously!
         if !all_wrappers.is_empty() {
@@ -600,7 +697,7 @@ pub fn find_symbol_impact_opts(
                     let matched: Vec<usize> = all_wrappers
                         .iter()
                         .enumerate()
-                        .filter_map(|(wi, w)| text.contains(w.as_str()).then_some(wi))
+                        .filter_map(|(wi, (w, _, _))| text.contains(w.as_str()).then_some(wi))
                         .collect();
                     if matched.is_empty() {
                         None
@@ -612,20 +709,30 @@ pub fn find_symbol_impact_opts(
             for (rel, idxs) in hits {
                 for wi in idxs {
                     per_wrapper_paths
-                        .entry(all_wrappers[wi].clone())
+                        .entry(all_wrappers[wi].0.clone())
                         .or_default()
                         .push(rel.clone());
                 }
             }
-            for w in all_wrappers {
+            for (w, origin_pkg, origin_path) in all_wrappers {
                 let subset = per_wrapper_paths.remove(&w).unwrap_or_default();
                 if subset.is_empty() {
                     continue;
                 }
-                let mut w_sw = find_callers_in_paths(repo, &subset, scanned, &w, 80);
+                let mut w_sw = find_callers_in_paths(repo, &subset, scanned, &w, 200);
                 // Filter out struct member field accesses (`sk->foo` / `.foo`) from function caller depth-2!
                 w_sw.sites.retain(|s| s.kind != "field");
+                // App-boundary isolation: if the wrapper is defined inside an `apps/<app>` package,
+                // never falsely pull in an unrelated `apps/<other-app>` function with the same name!
+                if origin_pkg.starts_with("apps/") {
+                    w_sw.sites.retain(|s| {
+                        s.package == origin_pkg || !s.package.starts_with("apps/")
+                    });
+                }
+                let _ = origin_path;
                 w_sw.total_sites = w_sw.sites.len();
+                let mf: HashSet<&str> = w_sw.sites.iter().map(|s| s.path.as_str()).collect();
+                w_sw.files_matched = mf.len();
                 w_sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
                 if w_sw.total_sites > 0 {
                     transitive_callers.push(w_sw);
@@ -799,6 +906,8 @@ pub fn find_symbol_impact_opts(
         transitive_callers,
         unexpanded_wrappers,
         reexports,
+        config_mentions,
+        related_hook_impls,
         docs_mentions,
         direct_tests,
         colocated_tests,
@@ -865,10 +974,34 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             impact.colocated_tests.join(", ")
         ));
     }
+    if impact.definitions.is_empty()
+        && impact.sweep.total_sites == 0
+        && impact.sweep.string_sites.is_empty()
+    {
+        lines.push(format!(
+            "WARNING: no definition or code/string reference found for `{}` (verify spelling or check docs/config mentions below).",
+            impact.symbol
+        ));
+    }
     if !impact.reexports.is_empty() {
         lines.push(format!(
             "Barrel / package re-exports: {}",
             impact.reexports.join(", ")
+        ));
+    }
+    if !impact.config_mentions.is_empty() {
+        lines.push(format!(
+            "Config / JSON / workflow files mentioning `{}` ({} file(s)): {}",
+            impact.symbol,
+            impact.config_mentions.len(),
+            impact.config_mentions.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !impact.related_hook_impls.is_empty() {
+        lines.push(format!(
+            "Related suffix/hook implementations ({} match(es)): {}",
+            impact.related_hook_impls.len(),
+            impact.related_hook_impls.join(", ")
         ));
     }
     if !impact.docs_mentions.is_empty() {
@@ -880,18 +1013,20 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         ));
     }
 
-    // Warn when definitions exist in >1 distinct package so same-named private helpers aren't conflated.
+    // Warn when non-header implementation definitions exist in >1 distinct package
+    // (excludes `include/` `.h` declarations/stubs and `.d.ts` files).
     let def_pkgs: HashSet<&str> = impact
         .sweep
         .definitions
         .iter()
+        .filter(|d| !d.path.ends_with(".h") && !d.path.ends_with(".d.ts") && d.kind == "definition")
         .map(|d| d.package.as_str())
         .collect();
     if def_pkgs.len() > 1 {
         let mut list: Vec<&str> = def_pkgs.into_iter().collect();
         list.sort();
         lines.push(format!(
-            "Note: multiple packages define `{}` ({}); check imports before merging refactor edits.",
+            "Note: multiple implementation packages define `{}` ({}); check imports before merging refactor edits.",
             impact.symbol,
             list.join(", ")
         ));
@@ -981,20 +1116,52 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     }
     for tr in &impact.transitive_callers {
         lines.push(String::new());
+        let non_def_calls = tr
+            .sites
+            .iter()
+            .filter(|s| s.kind != "definition" && s.kind != "declaration")
+            .count();
+        let dead_note = if non_def_calls == 0 {
+            " — 0 external callers (possibly dead code)"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "Transitive depth-2 callers via `{}` ({} sites across {} files):",
+            "Transitive depth-2 callers via `{}` ({} sites across {} files{dead_note}):",
             tr.symbol, tr.total_sites, tr.files_matched
         ));
-        for s in tr.sites.iter().take(30) {
-            let enc = s
-                .enclosing
-                .as_deref()
-                .map(|e| format!(" [{e}]"))
-                .unwrap_or_default();
-            lines.push(format!(
-                "  {}:{}{} ({}): {}",
-                s.path, s.line, enc, s.kind, s.snippet
-            ));
+        if tr.sites.len() > 25 {
+            // Auto-compact per-file grouping so depth-2 NEVER silently truncates files!
+            let mut by_file: BTreeMap<&str, Vec<&CallSite>> = BTreeMap::new();
+            for s in &tr.sites {
+                by_file.entry(s.path.as_str()).or_default().push(s);
+            }
+            for (path, fsites) in by_file {
+                let entries: Vec<String> = fsites
+                    .iter()
+                    .map(|s| {
+                        let enc = s
+                            .enclosing
+                            .as_deref()
+                            .map(|e| format!("[{e}]"))
+                            .unwrap_or_default();
+                        format!("L{}({}){}", s.line, s.kind, enc)
+                    })
+                    .collect();
+                lines.push(format!("  {path}: {}", entries.join(", ")));
+            }
+        } else {
+            for s in &tr.sites {
+                let enc = s
+                    .enclosing
+                    .as_deref()
+                    .map(|e| format!(" [{e}]"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  {}:{}{} ({}): {}",
+                    s.path, s.line, enc, s.kind, s.snippet
+                ));
+            }
         }
     }
     if !impact.unexpanded_wrappers.is_empty() {
@@ -1548,15 +1715,71 @@ pub fn contains_whole_word(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Replace comments and string literals with spaces while preserving `\n` line offsets 1:1.
+/// Handles arbitrarily nested JS/TS template-literal `${...}` expressions so code inside
+/// interpolations (and nested `` `...` `` strings) never corrupts line classification!
 pub fn strip_comments_and_strings(src: &str, is_python: bool) -> String {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut out = Vec::with_capacity(n);
     let mut i = 0;
+    // Each entry tracks nested `{` brace depth inside an active JS/TS `${...}` interpolation.
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+    let mut in_template = false;
 
     while i < n {
+        if in_template {
+            if bytes[i] == b'\\' && i + 1 < n {
+                out.push(b' ');
+                out.push(if bytes[i + 1] == b'\n' { b'\n' } else { b' ' });
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'{' {
+                out.extend_from_slice(b"  ");
+                i += 2;
+                template_brace_stack.push(0);
+                in_template = false;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                out.push(b' ');
+                i += 1;
+                in_template = false;
+                continue;
+            }
+            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+            i += 1;
+            continue;
+        }
+
         let c = bytes[i];
         let nxt = if i + 1 < n { bytes[i + 1] } else { 0 };
+
+        if !template_brace_stack.is_empty() {
+            if c == b'{' {
+                if let Some(top) = template_brace_stack.last_mut() {
+                    *top += 1;
+                }
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == b'}' {
+                if let Some(top) = template_brace_stack.last_mut()
+                    && *top > 0
+                {
+                    *top -= 1;
+                    out.push(c);
+                    i += 1;
+                    continue;
+                }
+                template_brace_stack.pop();
+                out.push(b' ');
+                i += 1;
+                in_template = true;
+                continue;
+            }
+        }
 
         if is_python {
             if c == b'#' {
@@ -1611,7 +1834,14 @@ pub fn strip_comments_and_strings(src: &str, is_python: bool) -> String {
             }
         }
 
-        if c == b'"' || c == b'`' || (c == b'\'' && should_start_single_quote(bytes, i, is_python)) {
+        if c == b'`' && !is_python {
+            out.push(b' ');
+            i += 1;
+            in_template = true;
+            continue;
+        }
+
+        if c == b'"' || (c == b'\'' && should_start_single_quote(bytes, i, is_python)) {
             let q = c;
             out.push(b' ');
             i += 1;
@@ -1627,13 +1857,12 @@ pub fn strip_comments_and_strings(src: &str, is_python: bool) -> String {
                     i += 1;
                     break;
                 }
-                if bytes[i] == b'\n' && q != b'`' {
-                    // Unterminated single-line string: stop at newline to avoid eating code.
+                if bytes[i] == b'\n' {
                     out.push(b'\n');
                     i += 1;
                     break;
                 }
-                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                out.push(b' ');
                 i += 1;
             }
             continue;
@@ -1746,8 +1975,15 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
             };
         }
     }
-    if trimmed.contains(&format!("{sym}(")) || trimmed.contains(&format!("{sym}<")) {
+    if trimmed.contains(&format!("{sym}(")) {
         return "call";
+    }
+    if let Some(pos) = trimmed.find(&format!("{sym}<")) {
+        let before = trimmed[..pos].trim_end();
+        // Exclude TS type annotations (`: Foo<T>`, `Promise<Foo<T>>`) from `call`
+        if !before.ends_with(':') && !before.ends_with('<') && !before.ends_with('|') && !before.ends_with('&') {
+            return "call";
+        }
     }
     "reference"
 }

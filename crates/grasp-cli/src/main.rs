@@ -222,7 +222,7 @@ struct Cli {
     timeout: u64,
 
     /// Stderr progress mode (auto emits a periodic heartbeat in non-TTY agent shells)
-    #[arg(long, value_enum, default_value_t = ProgressArg::Auto)]
+    #[arg(long, global = true, value_enum, default_value_t = ProgressArg::Auto)]
     progress: ProgressArg,
 
     /// Omit trailing declaration locations section
