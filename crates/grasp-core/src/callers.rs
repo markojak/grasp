@@ -22,7 +22,7 @@ pub struct CallSite {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing: Option<String>,
-    /// Nearby enclosing build/feature guard when detected within 5 lines (e.g. `__LGATE__.SSA >= 2`, `turnstileEnabled`).
+    /// Nearby enclosing build/feature guard when detected (e.g. `__FEATURE__.FLAG >= 2`, `turnstileEnabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
     pub snippet: String,
@@ -3452,14 +3452,47 @@ fn extract_if_cond(t: &str) -> Option<&str> {
     None
 }
 
+/// Check if a condition expression looks like a compile-time define (`__FOO__.BAR`),
+/// feature-flag check (`featFlag(...)`, `isEnabled(...)`), `process.env.*`, or metadata/options gate.
+fn is_feature_or_build_guard(cond: &str) -> bool {
+    let has_compile_define = cond.find("__").is_some_and(|p| {
+        let rest = &cond[p + 2..];
+        rest.find("__.")
+            .is_some_and(|end| end >= 2 && rest[..end].bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+    });
+    has_compile_define
+        || cond.contains("Flag(")
+        || cond.contains("flag(")
+        || cond.contains("Enabled")
+        || cond.contains("enabled")
+        || cond.contains("metadata?.")
+        || cond.contains("options?.")
+        || cond.contains("process.env.")
+}
+
+fn find_compile_define_pos(s: &str) -> Option<usize> {
+    let mut off = 0;
+    while let Some(rel) = s[off..].find("__") {
+        let p = off + rel;
+        let rest = &s[p + 2..];
+        if let Some(end) = rest.find("__.")
+            && end >= 2
+            && rest[..end].bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        {
+            return Some(p);
+        }
+        off = p + 2;
+    }
+    None
+}
+
 fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
     let cur_raw = raw_lines.get(line_no.saturating_sub(1)).copied()?;
     let cur_t = cur_raw.trim();
     let cur_indent = leading_indent(cur_raw);
 
     // 1. Check strictly preceding enclosing `if (...) {` / negated early-return lines FIRST so
-    // an outer `if (__LGATE__.WORKBENCH >= 2 || __LGATE__.VA >= 2)` wins over an inner argument
-    // ternary like `vaServerFeat({ flag: __LGATE__.VA >= 2 ? featFlag : () => true })`!
+    // an outer `if (__DEFINE__.A >= 2 || __DEFINE__.B >= 2)` wins over an inner argument ternary!
     let hi = line_no.saturating_sub(1).min(raw_lines.len());
     let lo = hi.saturating_sub(16);
     let mut min_seen_indent = cur_indent;
@@ -3479,11 +3512,7 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
             && !t.ends_with('{');
         if is_same_indent_early_ret
             && let Some(cond) = extract_if_cond(t)
-            && (cond.contains("__LGATE__.")
-                || cond.contains("featFlag(")
-                || cond.contains("enabled")
-                || cond.contains("turnstile")
-                || cond.contains("metadata?."))
+            && is_feature_or_build_guard(cond)
         {
             let negated = if let Some(inner) = cond.strip_prefix('!') {
                 inner.trim().to_string()
@@ -3499,10 +3528,7 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
             && (t.starts_with("if (") || t.starts_with("if("))
             && t.ends_with('{')
             && let Some(cond) = extract_if_cond(t)
-            && (cond.contains("__LGATE__.")
-                || cond.contains("featFlag(")
-                || cond.contains("turnstile")
-                || cond.contains("metadata?."))
+            && is_feature_or_build_guard(cond)
         {
             let compact: String = cond.chars().take(96).collect();
             if !compact.is_empty() {
@@ -3517,14 +3543,14 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
         }
     }
 
-    // 2. Fallback: inline same-line prefix guard ONLY when `__LGATE__.` appears BEFORE the call
-    // (`if (__LGATE__.X >= 2 && call(...))` or `__LGATE__.X >= 2 ? call(...)`, NOT inside an arg)!
+    // 2. Fallback: inline same-line prefix guard ONLY when a compile-time define (`__FOO__.BAR`)
+    // appears BEFORE the call (`__FOO__.BAR >= 2 && call(...)` or `__FOO__.BAR >= 2 ? call(...)`)!
     if !cur_t.starts_with("export ")
         && !cur_t.starts_with("function ")
-        && let Some(pos) = cur_t.find("__LGATE__.")
+        && let Some(pos) = find_compile_define_pos(cur_t)
     {
-        let before_lgate = &cur_t[..pos];
-        let inside_arg = before_lgate.contains('{') || before_lgate.contains(':');
+        let before_def = &cur_t[..pos];
+        let inside_arg = before_def.contains('{') || before_def.contains(':');
         if !inside_arg && (cur_t[pos..].contains("&&") || cur_t[pos..].contains('?')) {
             let end = cur_t[pos..]
                 .find("&&")

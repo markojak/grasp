@@ -235,4 +235,79 @@ Chronological technical log of every hill-climb round (`HC0`, `HC1`, …): exact
 - **Inline comment mentions + `--comments` + grep-mode typo stderr hints (`callers.rs`, `main.rs`):** Captures comment mentions (`<= 5` shown inline in `impact`, full list via `callers --comments`), emits typo hints on stderr in `--format grep`, and updated `callers --help` for comma-separated multi-symbol usage.
 - **HC14 Codex 3-Repo Panel:** **`8.17 / 10`** (`monorepo` `8.0/10`, `america` **`8.5/10`**, `linux` `8.0/10`; `100%` prefer `grasp` first over `rg`).
 
-- **Tests & CI gates:** `cargo test --workspace` (39/39), `--no-default-features` (36/36), `cargo clippy -- -D warnings` (0 warnings), hygiene grep clean.
+---
+
+## HC15 — Lock-Free `RwLock` Negative-Cached Ignore Walk, BPF `.skel.h` Host Harnesses + LSM Macro Linking, `.hbs`/`.agents/` Inclusion, Conditional Wrapper Notes (`6d47003`)
+
+- Replaced single `Mutex<HashMap>` in `fs.rs` with `RwLock<HashMap<PathBuf, Option<Arc<Gitignore>>>>` + `git_dir_cache` (caching negative `.gitignore`/`.ignore` hits across parallel threads); allowed `.agents/` alongside `.github/`.
+- Added `.hbs`/`.ejs`/`.tmpl` template scanning in `find_multi_symbol_impact`, automatic BPF `prog_tests/*.c` `.skel.h` userspace harness discovery, `LSM_HOOK` contract + `bpf_lsm_##NAME` macro linking, conditional wrapper warnings, and `--fast` Stage-3 `max_groups = 1` + generated `.d.ts` demotion.
+
+---
+
+## HC16 — Fix `colocated_tests` `HashSet` Nondeterminism, Keep `.agents/` Out of Semantic BM25 Seeds, Separate Definition vs Declaration Counts (`66329c2`)
+
+- Fixed `colocated_test_set.retain(|t| !direct_test_set.contains(t))` AFTER building `direct_test_set` (10/10 byte-identical SHA-256 across repeated JSON/text runs).
+- Excluded `.agents/` from semantic BM25 seeds while keeping it in `grasp grep`/`impact`, separated `definition(s)` vs `declaration(s)` summary counts, and compacted multi-symbol definition excerpts (`90` lines default).
+- **HC16 Codex 3-Repo Panel:** **`8.50 / 10`** — **`linux` hit `9.0 / 10`** (`1.22s` impact), `monorepo` `8.5/10`, `america` `8.0/10`.
+
+---
+
+## HC17 — Separate `Declaration` Headers & Hook/String Test Bindings, Console-Log String Filtering, Reexport-Aware Dead-Code Notes (`fc9493c`)
+
+- Added `DefinitionExcerpt.kind` (`Declaration "..."` vs `Definition "..."`), separated `direct_tests` vs `string_binding_tests`, filtered `console.*`/`logger.*` messages from dynamic `string_sites`, added reexport-aware dead-code notes, widened `is_generic_local_name`, and restored `18/18` `1.0000` MRR + `0.9583` Recall + `0.0108`/`0.0297` ECE.
+- **HC17 Codex 3-Repo Panel:** **`8.50 / 10`** (`monorepo` `8.5/10`, `america` `8.5/10`, `linux` `8.5/10` at `1.27s` median vs `rg`'s `1.56s`).
+
+---
+
+## HC18 / HC18b — `static inline` Header Definitions, Grouped LSM Contracts/Regs/Impls/BTF, Inline Call Guards, Directory-Index `package.json` Exports (`08b01ab`, `138556e`)
+
+- Classified `.h` `static inline` implementations accurately as `definition` vs prototype `;` as `declaration`; grouped Linux LSM output into `Hook contract & BPF macro`, `LSM hook registrations`, `LSM hook implementations`, and `BTF hook references`.
+- Added inline `guard` annotations (`__LGATE__.*`, `featFlag(...)`, `turnstileEnabled`, `#ifdef CONFIG_*`), directory-index `package.json` subpath matching (`src/feat/index.ts -> "./feat"`), and demoted `AGENTS.md`/`CLAUDE.md` in semantic BM25 (`0.08`).
+- **HC18b Panel:** Codex `america` hit **`8.7 / 10`**, `linux` `8.5 / 10`, `monorepo` `8.0 / 10`.
+
+---
+
+## HC19 / HC19b — Exact Quoted BPF `.skel.h` Matching (0 FP), Auto-Hook Docs, Static Conditional-Metadata Depth-3 Reachability, Single-Pass Multi-Symbol `callers` (`366a3d8`, `f8d6978`)
+
+- Changed BPF harness matching to exact quoted `"{stem}.skel.h"` (`0` false positives on `security_file_mprotect` `5/5`), auto-scanned docs for dispatched LSM hooks (`Documentation/bpf/prog_lsm.rst`, `security/ipe.rst`), added static conditional-metadata reachability on depth-3 (`0/9 wrapGET`, `0/2 wrapPOST` pass `turnstile:`), per-file + import-scoped depth-3 isolation, `.hbs` line numbers, and single-pass SIMD `find_multi_callers_in_paths` (`0.87s` on 97k-file Linux!).
+- **HC19b 6-Agent Panel:** Codex **`8.50 / 10`** (`8.5`/`8.5`/`8.5`); Claude `7.83 / 10` (`8.0`/`7.5`/`8.0`).
+
+---
+
+## HC20 — Zero-Alloc Thread-Local `read_raw_fast_with`, Ripgrep-Style `-g`/`--glob`, Exact `LSM_HOOK_INIT` Handler Extraction (`ima_file_mmap`), Template-Preserving `--code-only` (`5e50c98`)
+
+- Added thread-local reusable 64 KiB scratch buffer (`read_raw_fast_with`, zero per-file heap allocations across 96,578 Linux files: `grasp grep --docs` dropped `3.37s → 1.15s`, `grasp impact` `1.15s`, multi-symbol `callers` `0.88s`!).
+- Added `-g`/`--glob` on `PolicyArgs`/`FilesystemPolicy`, exact `LSM_HOOK_INIT(<hook>, <handler>)` extraction + definition lookup (`5/5` on `security_mmap_file` including `ima_file_mmap`!), balanced `(...)` guard extraction, interpolated template-literal preservation under `--code-only`, and deduped multi-symbol depth-2/3.
+- **HC20 6-Agent Panel:** **`linux` Codex hit `9.0 / 10`** (`1.19s` vs `rg` `1.57s`), **`linux` Claude jumped to `8.5 / 10`** (`+6.5` pts vs `HC0` `2/10`!).
+
+---
+
+## HC21 — Indentation-Checked + Negated Early-Return Guards, Exact Route-Import Indirect Tests (0 FP), `.hbs --code-only` + 8 MiB Grep Cap, `impact --comments`, Depth-3 Selftest Isolation (`49e8715`)
+
+- Rewrote `detect_call_guard` with indentation-verified block enclosure + negated single-line early-return handling (`!(__LGATE__.DOCUMENTS < 2)`) and 96-char cap; tightened indirect route test matching to exact matched route directory segments (`0` FP); enabled `.hbs` under `--code-only` and raised `MAX_GREP_FILE_BYTES = 8 MiB`; added `--comments` on `impact`, `bpf_lsm.c:24,33` BTF set link, and kernel selftest isolation at depth 2/3.
+- **Live Tier 1 Verification (`hc21-pinned-all18`, pinned `america @ f6f7df87`):** **`18/18` complete**, **Must-Find Recall `0.9583`**, **MRR `1.0000` (`18/18`)**, **Span Recall `0.9333`**, **All-18 ECE `0.0106` / Dev `0.0144` / Holdout `0.0297`**, **`100.0%` callers (`392/392`, 0 FP)**.
+- **HC21 Claude Panel:** **`america` Claude jumped to `8.5 / 10`** (`0.44s`, `83/83` exact parity), `linux` Claude `8.0 / 10` (`0` omissions, `0` FP).
+
+---
+
+## HC22 / HC22b — Cross-Package Shadow-Definition Exclusion, Depth-3 Cap `16` + Unexpanded List, Metadata-Parameter Reachability Guard, `SKILL.md` Refresh (`063fde1`, `042c786`)
+
+- Excluded cross-package shadow definitions (`apps/ndstudio-gov/web/lib/core.ts` defining its own `createRateLimitMiddleware`) from depth-2 callers; widened depth-3 cap to `16` with explicit `Unexpanded depth-3 wrappers`; restricted conditional-metadata reachability to wrappers taking `metadata`/`options` in a 6-line signature window (`7/9` `wrapGET` pass `rateLimit:`, `0/9` pass `turnstile:`, zero false unreachable on `rateLimitedProcedure`); refreshed embedded & global `SKILL.md`.
+- **HC22b Codex Panel:** **`america` hit `9.0 / 10`** (`0.10s` scan beating `rg` `0.13–0.30s`!), `linux` `8.5 / 10`.
+
+---
+
+## HC23 — JS/TS Object/Interface `property` Separation (`sameSite:`) & Syscall-Aware Dead-Code Guard (`fc8fa32`)
+
+- Classified JS/TS object-literal and interface property keys (`sameSite: "lax"`, `sameSite?: ...`) as `kind = "property"` and excluded them from depth-2/3 wrapper expansion; stopped tagging `sys_*`/`ksys_*`/`compat_sys_*` kernel syscalls as possibly dead code.
+- **HC23 Codex 3-Repo Panel (`8.67 / 10` mean):** **`monorepo` hit `9.0 / 10`** (`0.19s` callers beating `rg` `0.32s`, `101/101` exact matches!), `america` `8.5 / 10`, `linux` `8.5 / 10`.
+
+---
+
+## HC24 — Enclosing-Guard Priority Over Inner Argument Ternary, Test-Title String Filtering, `arch/` Entry Dead-Code Guard (`2c3b9a7`)
+
+- Prioritized enclosing `if (...) {` guards over inner argument ternaries (`resources.ts:36` now accurately reports `__LGATE__.WORKBENCH >= 2 || __LGATE__.VA >= 2`), filtered `describe()`/`it()`/`test()` titles from `string_sites`, suppressed bogus dead-code notes on `arch/**/*.c` syscall entrypoints (`xtensa_shmat`), and updated `--code-only` help wording.
+- **Verification (`hc24-replay-all18` + `hc24_callers.json`):** Must-Find Recall **`0.9583`**, MRR **`1.0000`**, ECE **`0.0106` all / `0.0144` dev / `0.0297` holdout**, Callers **`100.0%` (`392/392`, `0` FP, `898ms` Linux)**, `39/39` workspace tests + `36/36` `--no-default-features`, `0` Clippy warnings, hygiene grep clean.
+- **HC24 Codex 3-Repo Panel:** **`8.50 / 10`** simultaneous mean (`monorepo` `8.5/10` at `0.19s` callers vs `rg` `0.24–0.29s`, `america` `8.5/10`, `linux` `8.5/10`; **all 3 repos individually achieved `9.0/10` across `HC16`–`HC23`**, and **100% of clean-context agents prefer `grasp` first over `rg`**).
+
+- **Tests & CI gates:** `cargo test --workspace` (39/39), `--no-default-features` (36/36), `cargo clippy -- -D warnings` (0 warnings), `diff -u` `SKILL.md` parity clean, hygiene grep clean.
