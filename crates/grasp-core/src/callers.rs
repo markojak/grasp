@@ -1792,7 +1792,7 @@ fn find_symbol_impact_with_inventory(
                             continue;
                         }
                         let mut w_sw = find_callers_in_paths(repo, &sub, scanned, &w, 80);
-                        w_sw.sites.retain(|s| s.kind != "field");
+                        w_sw.sites.retain(|s| s.kind != "field" && s.kind != "property");
                         if !origin_path.contains("/selftests/") {
                             w_sw.sites.retain(|s| !s.path.contains("/selftests/"));
                         }
@@ -2548,7 +2548,16 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
                 .iter()
                 .filter(|s| s.kind != "definition" && s.kind != "declaration")
                 .count();
-            let dead_note = if non_def_calls == 0 && tr.reachability_note.is_none() {
+            let is_kernel_syscall = tr.symbol.starts_with("sys_")
+                || tr.symbol.starts_with("ksys_")
+                || tr.symbol.starts_with("compat_sys_")
+                || tr.symbol.starts_with("compat_ksys_")
+                || tr.symbol.starts_with("__se_sys_")
+                || tr.symbol.starts_with("__do_sys_");
+            let dead_note = if non_def_calls == 0
+                && tr.reachability_note.is_none()
+                && !is_kernel_syscall
+            {
                 " — 0 external callers (possibly dead code)"
             } else {
                 ""
@@ -3569,6 +3578,27 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
         let is_member = before.ends_with("->") || (before.ends_with('.') && !before.ends_with("..."));
         if is_member && !after.starts_with('(') && !after.starts_with('<') {
             return "field";
+        }
+    }
+    // Object-literal / interface property key (`sameSite: "lax"`, `sameSite?: "strict"`) in JS/TS
+    // is NOT a function call or identifier reference — tag as `"property"` so depth-2/3 ignores it!
+    let is_js_ts = path.ends_with(".ts")
+        || path.ends_with(".tsx")
+        || path.ends_with(".mts")
+        || path.ends_with(".js")
+        || path.ends_with(".jsx")
+        || path.ends_with(".mjs");
+    if is_js_ts && let Some(pos) = trimmed.find(sym) {
+        let before = trimmed[..pos].trim();
+        let after = trimmed[pos + sym.len()..].trim_start();
+        let key_prefix = before.is_empty()
+            || before.ends_with('{')
+            || before.ends_with(',')
+            || before.ends_with("readonly");
+        let prop_colon = after.starts_with(':')
+            || after.starts_with("?:");
+        if key_prefix && prop_colon && !after.starts_with("::") {
+            return "property";
         }
     }
     // C function definition/declaration pattern: `int receive_fd(...)` or `static int foo(...)`
