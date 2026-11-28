@@ -2542,7 +2542,7 @@ fn promote_intra_file_call_graph(
                 continue;
             }
             let span_lines = e.saturating_sub(s) + 1;
-            if !(8..=120).contains(&span_lines) || !is_executable(s, e) {
+            if !(8..=260).contains(&span_lines) || !is_executable(s, e) {
                 continue;
             }
             let sn = short_name(name);
