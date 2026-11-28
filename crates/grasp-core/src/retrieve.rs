@@ -369,8 +369,8 @@ where
     let mut all_code_paths: Vec<String> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
-            let seed_budget = if options.fast { 16 } else { HYBRID_FILE_SEEDS };
-            let dir_budget = if options.fast { 4 } else { HYBRID_CONCEPTUAL_DIRS };
+            let seed_budget = if options.fast { 12 } else { HYBRID_FILE_SEEDS };
+            let dir_budget = if options.fast { 3 } else { HYBRID_CONCEPTUAL_DIRS };
             let plan = build_hybrid_plan(
                 &repo,
                 &options.query,
@@ -381,7 +381,7 @@ where
             all_code_paths = plan
                 .all_eligible_paths
                 .iter()
-                .filter(|p| classify_file(p, None) == FileType::Code)
+                .filter(|p| crate::callers::is_code_scannable(p))
                 .cloned()
                 .collect();
             // Run 100%-exhaustive AST/comment-filtered caller sweeps when `--callers <SYM>` is
@@ -1364,7 +1364,7 @@ where
     } else {
         ordered.len().min(MAX_ASSESS_FILES * 2)
     };
-    let max_deep = if options.fast { 4 } else { MAX_DEEP_SELECT_FILES };
+    let max_deep = if options.fast { 2 } else { MAX_DEEP_SELECT_FILES };
     let mut assessed_map: HashMap<String, (Vec<String>, Option<f64>)> = HashMap::new();
     let run_stage2 = !stop
         && !options.fast

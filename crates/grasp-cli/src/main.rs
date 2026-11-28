@@ -245,7 +245,7 @@ struct Cli {
     #[arg(long, value_name = "N")]
     max_files: Option<usize>,
 
-    /// Low-latency semantic mode (~5-8s cold: 16 seeds, single wave, top-4 deep selection)
+    /// Low-latency semantic mode (12 seeds, single wave, top-2 deep selection)
     #[arg(long)]
     fast: bool,
 

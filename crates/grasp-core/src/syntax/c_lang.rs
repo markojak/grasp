@@ -266,8 +266,10 @@ fn extract_declarator_ident(node: Node<'_>, src: &[u8]) -> Option<String> {
             .or_else(|| {
                 let mut cur = node.walk();
                 node.named_children(&mut cur)
+                    .filter(|ch| ch.kind() != "initializer_list" && ch.kind() != "initializer_pair")
                     .find_map(|ch| extract_declarator_ident(ch, src))
             }),
+        "initializer_list" | "initializer_pair" | "field_designator" => None,
         _ => {
             let mut cur = node.walk();
             node.named_children(&mut cur)

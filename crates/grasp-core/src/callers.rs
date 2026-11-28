@@ -10,7 +10,7 @@ use crate::hybrid::package_prefix;
 use crate::syntax::{inspect_source, DEFAULT_MAX_UNIT_BYTES};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// A single verified code occurrence of a symbol.
@@ -49,19 +49,52 @@ pub struct CallerSweep {
 
 const MAX_CALLER_FILE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Run a 100%-exhaustive parallel code reference sweep for `symbol` across all eligible code
-/// files under `repo`, stripping comments and string literals before whole-word matching,
-/// while reporting string-literal bindings and filtered comment counts transparently.
+/// Treat BOTH `FileType::Code` AND executable-code config files (e.g. `vitest.config.ts`,
+/// `astro.config.ts`, `next.config.ts`, `tailwind.config.ts`) as scannable code so caller
+/// and impact audits never miss TypeScript/JavaScript config callers!
+pub fn is_code_scannable(path: &str) -> bool {
+    if classify_file(path, None) == FileType::Code {
+        return true;
+    }
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "ts" | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "mjs"
+                    | "cjs"
+                    | "mts"
+                    | "cts"
+                    | "rs"
+                    | "py"
+                    | "pyi"
+                    | "go"
+                    | "c"
+                    | "h"
+                    | "cc"
+                    | "cpp"
+                    | "hpp"
+                    | "astro"
+                    | "vue"
+                    | "svelte"
+            )
+        })
+}
+
+/// Run an exhaustive parallel code reference sweep for `symbol` across all eligible code
+/// files (including `.ts`/`.js` configs) under `repo`, stripping comments and string literals
+/// before whole-word matching while surfacing string-literal bindings & filtered comment counts.
 pub fn find_callers(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> CallerSweep {
     let inv = repo.inventory(true, |_| {});
     let paths = inv.paths.unwrap_or_default();
     let total_paths = paths.len();
     let code_paths: Vec<String> = paths
         .into_iter()
-        .filter(|p| {
-            let ft = classify_file(p, None);
-            ft == FileType::Code
-        })
+        .filter(|p| is_code_scannable(p))
         .collect();
     let files_scanned = code_paths.len();
     let mut sweep = find_callers_in_paths(repo, &code_paths, files_scanned, symbol, max_sites);
@@ -341,6 +374,8 @@ pub struct SymbolImpact {
     pub sweep: CallerSweep,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitive_callers: Vec<CallerSweep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpanded_wrappers: Vec<String>,
     pub colocated_tests: Vec<String>,
     pub instruction_files: Vec<String>,
 }
@@ -348,6 +383,64 @@ pub struct SymbolImpact {
 /// Compute a complete, zero-model-call symbol impact packet in `< 400 ms` even on 97k-file repos.
 pub fn find_symbol_impact(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> SymbolImpact {
     find_symbol_impact_depth(repo, symbol, max_sites, 1)
+}
+
+fn is_generic_local_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "result"
+            | "results"
+            | "value"
+            | "values"
+            | "config"
+            | "cfg"
+            | "data"
+            | "error"
+            | "err"
+            | "state"
+            | "input"
+            | "output"
+            | "options"
+            | "opts"
+            | "props"
+            | "context"
+            | "ctx"
+            | "client"
+            | "server"
+            | "handler"
+            | "index"
+            | "default"
+            | "export"
+            | "worker"
+            | "gates"
+            | "gate"
+            | "response"
+            | "request"
+            | "req"
+            | "res"
+            | "body"
+            | "headers"
+            | "params"
+            | "query"
+            | "items"
+            | "item"
+            | "entry"
+            | "entries"
+            | "list"
+            | "map"
+            | "set"
+            | "init"
+            | "main"
+            | "test"
+            | "tests"
+            | "run"
+            | "get"
+            | "post"
+            | "put"
+            | "delete"
+            | "patch"
+            | "head"
+    )
 }
 
 /// Compute a complete symbol impact packet with optional transitive caller expansion (`depth >= 2`).
@@ -363,40 +456,95 @@ pub fn find_symbol_impact_depth(
     let eligible_set: HashSet<String> = all_paths.iter().cloned().collect();
     let code_paths: Vec<String> = all_paths
         .into_iter()
-        .filter(|p| classify_file(p, None) == FileType::Code)
+        .filter(|p| is_code_scannable(p))
         .collect();
     let scanned = code_paths.len();
     let mut sweep = find_callers_in_paths(repo, &code_paths, scanned, symbol, max_sites);
     sweep.non_code_files_skipped = total_paths.saturating_sub(scanned);
 
-    // Optional depth-2 transitive callers: expand up to 4 distinct enclosing wrapper functions
-    // that call `symbol` (e.g. `verifyTurnstile -> createTurnstileMiddleware -> apps`).
+    // Optional depth-2 transitive callers: expand up to 12 genuine non-generic wrapper
+    // functions (excluding test files and local const bindings) in ONE single parallel pass
+    // over `code_paths`, and transparently list any remaining `unexpanded_wrappers`.
     let mut transitive_callers = Vec::new();
+    let mut unexpanded_wrappers = Vec::new();
     if depth >= 2 {
-        let mut wrappers: Vec<String> = Vec::new();
+        let mut all_wrappers: Vec<String> = Vec::new();
         for s in &sweep.sites {
             if s.kind != "call" {
+                continue;
+            }
+            let p_low = s.path.to_ascii_lowercase();
+            if p_low.contains(".test.")
+                || p_low.contains(".spec.")
+                || p_low.contains("/__tests__/")
+                || p_low.ends_with("_test.go")
+                || p_low.contains("/tests/")
+                || p_low.contains("/selftests/")
+            {
                 continue;
             }
             if let Some(enc) = &s.enclosing {
                 let name = enc.split('@').next().unwrap_or(enc);
                 let short = name.rsplit(['.', ':']).next().unwrap_or(name);
-                if short.len() >= 5
+                // Require distinctive function-like identifier (length >= 6, not a generic local var,
+                // not a bare lowercase single word when it's a TS/JS const assignment).
+                let is_distinctive = short.len() >= 6
                     && short != symbol
-                    && !wrappers.iter().any(|w| w == short)
-                {
-                    wrappers.push(short.to_string());
-                    if wrappers.len() >= 4 {
-                        break;
-                    }
+                    && !is_generic_local_name(short)
+                    && (short.contains('_')
+                        || short
+                            .as_bytes()
+                            .windows(2)
+                            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+                        || s.path.ends_with(".c")
+                        || s.path.ends_with(".h")
+                        || s.path.ends_with(".rs"));
+                if is_distinctive && !all_wrappers.iter().any(|w| w == short) {
+                    all_wrappers.push(short.to_string());
                 }
             }
         }
-        for w in wrappers {
-            let mut w_sw = find_callers_in_paths(repo, &code_paths, scanned, &w, 80);
-            w_sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
-            if w_sw.total_sites > 0 {
-                transitive_callers.push(w_sw);
+        const MAX_EXPANDED_WRAPPERS: usize = 12;
+        if all_wrappers.len() > MAX_EXPANDED_WRAPPERS {
+            unexpanded_wrappers = all_wrappers.split_off(MAX_EXPANDED_WRAPPERS);
+        }
+        // Single parallel pass across `code_paths` for all wrappers simultaneously!
+        if !all_wrappers.is_empty() {
+            let mut per_wrapper_paths: HashMap<String, Vec<String>> = HashMap::new();
+            let hits: Vec<(String, Vec<usize>)> = code_paths
+                .par_iter()
+                .filter_map(|rel| {
+                    let text = repo.read_scan_text(rel, MAX_CALLER_FILE_BYTES)?;
+                    let matched: Vec<usize> = all_wrappers
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(wi, w)| text.contains(w.as_str()).then_some(wi))
+                        .collect();
+                    if matched.is_empty() {
+                        None
+                    } else {
+                        Some((rel.clone(), matched))
+                    }
+                })
+                .collect();
+            for (rel, idxs) in hits {
+                for wi in idxs {
+                    per_wrapper_paths
+                        .entry(all_wrappers[wi].clone())
+                        .or_default()
+                        .push(rel.clone());
+                }
+            }
+            for w in all_wrappers {
+                let subset = per_wrapper_paths.remove(&w).unwrap_or_default();
+                if subset.is_empty() {
+                    continue;
+                }
+                let mut w_sw = find_callers_in_paths(repo, &subset, scanned, &w, 80);
+                w_sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
+                if w_sw.total_sites > 0 {
+                    transitive_callers.push(w_sw);
+                }
             }
         }
     }
@@ -522,23 +670,24 @@ pub fn find_symbol_impact_depth(
         definitions: def_excerpts,
         sweep,
         transitive_callers,
+        unexpanded_wrappers,
         colocated_tests,
         instruction_files,
     }
 }
 
 /// Render a complete `SymbolImpact` packet with line-numbered definition bodies,
-/// 100%-exhaustive grouped code sites + string-literal bindings + filtered comment count,
+/// exhaustive grouped code sites + string-literal bindings + filtered comment count,
 /// colocated/indirect tests, transitive callers, and `AGENTS.md` pointers.
 pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     let mut lines = Vec::new();
     let skip_note = if impact.sweep.non_code_files_skipped > 0 {
-        format!(", {} non-code files skipped", impact.sweep.non_code_files_skipped)
+        format!(", {} non-code files skipped (use `grasp grep --docs` for docs/data)", impact.sweep.non_code_files_skipped)
     } else {
         String::new()
     };
     lines.push(format!(
-        "grasp impact `{}`: {} definition(s), {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}; 100% code sweep).",
+        "grasp impact `{}`: {} definition(s), {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}).",
         impact.symbol,
         impact.definitions.len(),
         impact.sweep.total_sites,
@@ -570,13 +719,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     }
     if !impact.colocated_tests.is_empty() {
         lines.push(format!(
-            "Tests exercising `{}` (colocated + indirect): {}",
+            "Direct symbol tests (colocated + referencing `{}`): {}",
             impact.symbol,
             impact.colocated_tests.join(", ")
         ));
     } else {
         lines.push(format!(
-            "Tests exercising `{}`: none found (untested symbol).",
+            "Direct symbol tests: none referencing `{}` directly (may still be covered indirectly by route/integration tests).",
             impact.symbol
         ));
     }
@@ -660,6 +809,14 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             ));
         }
     }
+    if !impact.unexpanded_wrappers.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "Unexpanded depth-2 wrappers ({} additional — run `grasp callers <NAME>` if needed): {}",
+            impact.unexpanded_wrappers.len(),
+            impact.unexpanded_wrappers.join(", ")
+        ));
+    }
     lines.push("End impact.".into());
     format!("{}\n", lines.join("\n"))
 }
@@ -690,6 +847,8 @@ pub fn render_caller_sweep_grep(sweep: &CallerSweep) -> String {
 pub struct GrepResult {
     pub pattern: String,
     pub files_scanned: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
     pub files_matched: usize,
     pub total_matches: usize,
     pub by_package: BTreeMap<String, usize>,
@@ -698,9 +857,10 @@ pub struct GrepResult {
     pub truncated: bool,
 }
 
-/// Run an instant parallel regex search across all eligible code/config (and optional docs)
-/// files, enriching every match with Tree-sitter enclosing symbol, code/string/comment kind,
-/// per-package counts, and applicable `AGENTS.md` files (0 model calls).
+/// Run an instant parallel regex search across ALL text-eligible files (code, config, JSON/data,
+/// templates like `.hbs`, and docs when `--docs` or `--only docs` is set), enriching every
+/// match with Tree-sitter enclosing symbol, code/string/comment kind, per-package counts,
+/// and applicable `AGENTS.md` files (0 model calls).
 pub fn grep_pattern(
     repo: &RepoFilesystem,
     pattern: &str,
@@ -711,16 +871,26 @@ pub fn grep_pattern(
     let re = regex::Regex::new(pattern)?;
     let inv = repo.inventory(true, |_| {});
     let all_paths = inv.paths.unwrap_or_default();
+    let total_eligible = all_paths.len();
     let scan_paths: Vec<String> = all_paths
         .into_iter()
         .filter(|p| {
             let ft = classify_file(p, None);
-            ft == FileType::Code
-                || ft == FileType::Config
-                || (include_docs && ft == FileType::Docs)
+            if matches!(ft, FileType::Audio | FileType::Video | FileType::Archives) {
+                return false;
+            }
+            if ft == FileType::Docs && !include_docs {
+                return false;
+            }
+            // Skip minified lockfiles/huge bundles cleanly while keeping JSON suites, .hbs templates, and .env.example.
+            let low = p.to_ascii_lowercase();
+            !(low.ends_with(".lock")
+                || low.ends_with("package-lock.json")
+                || low.ends_with(".min.js"))
         })
         .collect();
     let files_scanned = scan_paths.len();
+    let files_skipped = total_eligible.saturating_sub(files_scanned);
 
     let per_file: Vec<(String, Vec<CallSite>)> = scan_paths
         .par_iter()
@@ -856,6 +1026,7 @@ pub fn grep_pattern(
     Ok(GrepResult {
         pattern: pattern.to_string(),
         files_scanned,
+        files_skipped,
         files_matched: matched_files.len(),
         total_matches,
         by_package,
@@ -867,8 +1038,13 @@ pub fn grep_pattern(
 
 pub fn render_grep_result_text(res: &GrepResult) -> String {
     let mut lines = Vec::new();
+    let skip_note = if res.files_skipped > 0 {
+        format!(", {} docs/binary files skipped; pass --docs for docs", res.files_skipped)
+    } else {
+        String::new()
+    };
     lines.push(format!(
-        "grasp grep `{}`: {} match(es) across {} file(s) (scanned {} files).",
+        "grasp grep `{}`: {} match(es) across {} file(s) (scanned {} files{skip_note}).",
         res.pattern, res.total_matches, res.files_matched, res.files_scanned
     ));
     if !res.instruction_files.is_empty() {
