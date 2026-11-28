@@ -747,6 +747,12 @@ pub fn find_multi_symbol_impact(
         }
     }
 
+    let effective_def_lines = if clean_syms.len() > 1 && max_def_lines == 200 {
+        // Keep multi-symbol packets compact by default (~40% fewer tokens); `--max-def-lines 0` lifts cap.
+        90
+    } else {
+        max_def_lines
+    };
     clean_syms
         .iter()
         .enumerate()
@@ -763,7 +769,7 @@ pub fn find_multi_symbol_impact(
                 s,
                 max_sites,
                 depth,
-                max_def_lines,
+                effective_def_lines,
             )
         })
         .collect()
@@ -1597,11 +1603,14 @@ fn find_symbol_impact_with_inventory(
             } else {
                 format!("{parent}/{cname}")
             };
-            if eligible_set.contains(&rel) && !direct_test_set.contains(&rel) {
+            if eligible_set.contains(&rel) {
                 colocated_test_set.insert(rel);
             }
         }
     }
+    // Remove any test already in `direct_test_set` AFTER finishing the loop so `colocated_tests`
+    // is 100% deterministic regardless of HashSet iteration order!
+    colocated_test_set.retain(|t| !direct_test_set.contains(t));
     let mut direct_tests: Vec<String> = direct_test_set.into_iter().collect();
     direct_tests.sort();
     let mut colocated_tests: Vec<String> = colocated_test_set.into_iter().collect();
@@ -1681,10 +1690,26 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     } else {
         String::new()
     };
+    let def_only_cnt = impact
+        .sweep
+        .definitions
+        .iter()
+        .filter(|d| d.kind == "definition")
+        .count();
+    let decl_only_cnt = impact
+        .sweep
+        .definitions
+        .iter()
+        .filter(|d| d.kind == "declaration")
+        .count();
+    let def_summary = if decl_only_cnt > 0 {
+        format!("{def_only_cnt} definition(s), {decl_only_cnt} declaration(s)")
+    } else {
+        format!("{} definition(s)", impact.definitions.len())
+    };
     lines.push(format!(
-        "grasp impact `{}`: {} definition(s), {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}).",
+        "grasp impact `{}`: {def_summary}, {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}).",
         impact.symbol,
-        impact.definitions.len(),
         impact.sweep.total_sites,
         impact.sweep.files_matched,
         impact.sweep.string_sites.len(),

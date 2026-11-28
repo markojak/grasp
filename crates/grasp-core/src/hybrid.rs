@@ -126,12 +126,15 @@ pub fn build_hybrid_plan(
     let paths: Vec<String> = raw_paths
         .into_iter()
         .filter(|p| {
+            if p.starts_with(".agents/") {
+                return false;
+            }
             let fname = Path::new(p)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            // Keep `.gitward.json` / `.env.example` / `.dev.vars.example` for `grasp grep` & `impact`,
+            // Keep `.gitward.json` / `.env.example` / `.dev.vars.example` / `.agents/` for `grasp grep` & `impact`,
             // not as noisy semantic BM25 behavioral seeds.
             !matches!(
                 fname.as_str(),
