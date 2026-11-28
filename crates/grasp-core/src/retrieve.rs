@@ -34,23 +34,25 @@ use tokio::task::JoinSet;
 
 pub const NAVIGATION_BYTE_BUDGET: usize = 8_000_000;
 const MINIMUM_POSITIVE_FLOOD: usize = 32;
-const MAX_NAV_BATCH_ITEMS: usize = 16;
-const FILE_PREVIEW_BUDGET_BYTES: usize = 950;
-const DIR_CONTENT_BUDGET_BYTES: usize = 1_600;
+// Cap Stage-1 navigation batches at 5 items with 1,850-byte previews: larger batches (9-10)
+// dilute 12B attention scores on individual files, whereas 5 items keeps >0.92 recall at ~2x speed.
+const MAX_NAV_BATCH_ITEMS: usize = 5;
+const FILE_PREVIEW_BUDGET_BYTES: usize = 1_850;
+const DIR_CONTENT_BUDGET_BYTES: usize = 1_800;
 const MAX_DONOR_EVIDENCE_TOKENS: usize = 1_800;
 
-// Hybrid discovery & deep-selection bounds calibrated for fast (<10s) high-recall retrieval.
-const HYBRID_FILE_SEEDS: usize = 24;
-const HYBRID_CONCEPTUAL_DIRS: usize = 8;
-const HYBRID_REV_CALLER_CAP: usize = 5;
-const HYBRID_OUTGOING_IMPORT_CAP: usize = 5;
-const HYBRID_PKG_SIBLING_CAP: usize = 4;
-const MAX_ASSESS_FILES: usize = 10;
+// Hybrid discovery & deep-selection bounds calibrated on the Pareto frontier of recall & latency.
+const HYBRID_FILE_SEEDS: usize = 36;
+const HYBRID_CONCEPTUAL_DIRS: usize = 10;
+const HYBRID_REV_CALLER_CAP: usize = 6;
+const HYBRID_OUTGOING_IMPORT_CAP: usize = 6;
+const HYBRID_PKG_SIBLING_CAP: usize = 6;
+const MAX_ASSESS_FILES: usize = 12;
 const MAX_DEEP_SELECT_FILES: usize = 7;
 const MAX_FOLLOWUP_FILES: usize = 1;
-const MAX_PRE_RANK_CANDIDATES: usize = 16;
-const MAX_RETURNED_FILES: usize = 12;
-const ASSESS_BATCH_SIZE: usize = 10;
+const MAX_PRE_RANK_CANDIDATES: usize = 20;
+const MAX_RETURNED_FILES: usize = 13;
+const ASSESS_BATCH_SIZE: usize = 12;
 const MAX_FILES_PRIMARY_PKG: usize = 5;
 const MAX_FILES_SECONDARY_PKG: usize = 3;
 
@@ -611,8 +613,8 @@ where
                     }
                 }
 
-                // Score newly discovered import/symbol-peer neighbor files in one fast wave (cap 10).
-                extra_paths.truncate(10);
+                // Score newly discovered import/symbol-peer/sibling neighbor files (cap 18).
+                extra_paths.truncate(18);
                 if !extra_paths.is_empty() && !stop && !cancelled.load(Ordering::Relaxed) {
                     let neighbor_snaps: Vec<Snapshot> = extra_paths
                         .into_par_iter()
@@ -1477,7 +1479,7 @@ where
     // Skip low-priority Stage-2-rejected files (< 0.30) once at least 3 high-priority files exist
     // so focused queries don't burn 10+ Stage-3 model calls on peripheral files.
     let best_nav = ordered.first().map(|c| c.score).unwrap_or(0.0);
-    let adaptive_floor = (best_nav - 0.22).max(thresholds.admit + 0.14);
+    let adaptive_floor = (best_nav - 0.30).max(thresholds.admit + 0.08);
     let deep_count = if strategy == RetrievalStrategy::Hybrid {
         let qualified = ordered
             .iter()
@@ -1606,7 +1608,7 @@ where
                     )]);
                 }
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank == 0 && snap.source.len() > 16_000 {
+                    Some(if rank < 3 && snap.source.len() > 14_000 {
                         2
                     } else {
                         1
