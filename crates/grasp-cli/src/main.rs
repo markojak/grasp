@@ -634,17 +634,13 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     .into_iter()
                     .filter(|p| grasp_core::callers::is_code_scannable(p))
                     .collect();
-                let scanned = code_paths.len();
-                let mut sweeps: Vec<grasp_core::callers::CallerSweep> = syms
-                    .iter()
-                    .map(|s| {
-                        let mut sw = grasp_core::callers::find_callers_in_paths(
-                            &repo, &code_paths, scanned, s, max_sites,
-                        );
-                        sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
-                        sw
-                    })
-                    .collect();
+                let mut sweeps = grasp_core::callers::find_multi_callers_in_paths(
+                    &repo,
+                    &code_paths,
+                    total_paths,
+                    &syms,
+                    max_sites,
+                );
                 let all_empty = sweeps
                     .iter()
                     .all(|sw| sw.total_sites == 0 && sw.string_sites.is_empty());
