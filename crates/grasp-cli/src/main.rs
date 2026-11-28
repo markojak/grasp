@@ -376,6 +376,9 @@ enum Commands {
         /// Call-graph depth (1 = direct sites, 2 = also expand enclosing wrapper callers)
         #[arg(long, default_value_t = 1)]
         depth: usize,
+        /// Maximum lines to show per definition body (0 = unlimited; default 200)
+        #[arg(long, default_value_t = 200)]
+        max_def_lines: usize,
         /// Optional accompanying regex pattern to also sweep across text/template/JSON files (e.g. `--grep 'cf-turnstile-response'`)
         #[arg(long = "grep", value_name = "PATTERN")]
         grep_pat: Option<String>,
@@ -623,6 +626,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 root,
                 max_sites,
                 depth,
+                max_def_lines,
                 grep_pat,
                 format,
                 policy,
@@ -638,7 +642,15 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     .collect();
                 let impacts: Vec<grasp_core::callers::SymbolImpact> = syms
                     .iter()
-                    .map(|s| grasp_core::callers::find_symbol_impact_depth(&repo, s, max_sites, depth))
+                    .map(|s| {
+                        grasp_core::callers::find_symbol_impact_opts(
+                            &repo,
+                            s,
+                            max_sites,
+                            depth,
+                            max_def_lines,
+                        )
+                    })
                     .collect();
                 let extra_grep = match grep_pat {
                     Some(pat) => Some(
@@ -1009,6 +1021,12 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
     }
 
     let output_text = if cli.paths {
+        if result.files.is_empty() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "grasp: 0 confident matches found (try broader terms or `grasp grep`)."
+            );
+        }
         render_result_paths(&result)
     } else {
         match cli.format {

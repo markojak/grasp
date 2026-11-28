@@ -143,9 +143,17 @@ pub fn find_callers_in_paths(
             if !text.contains(sym) {
                 return None;
             }
-            let is_py = rel.ends_with(".py") || rel.ends_with(".pyi");
-            let code_only = strip_comments_and_strings(&text, is_py);
-            let no_comments = strip_comments_only(&text, is_py);
+            let is_hash_comment = rel.ends_with(".py")
+                || rel.ends_with(".pyi")
+                || rel.ends_with(".sh")
+                || rel.ends_with(".bash")
+                || rel.ends_with(".zsh")
+                || rel.ends_with(".mk")
+                || rel.ends_with("Makefile")
+                || rel.ends_with(".yml")
+                || rel.ends_with(".yaml");
+            let code_only = strip_comments_and_strings(&text, is_hash_comment);
+            let no_comments = strip_comments_only(&text, is_hash_comment);
             let mut matched_code_lines: Vec<usize> = Vec::new();
             let mut matched_string_lines: Vec<usize> = Vec::new();
             let mut comment_count = 0usize;
@@ -360,13 +368,16 @@ pub struct DefinitionExcerpt {
     pub path: String,
     pub start_line: usize,
     pub end_line: usize,
+    pub full_end_line: usize,
+    pub truncated: bool,
     pub symbol: String,
     pub source: String,
 }
 
 /// Complete instant refactor/impact packet (`0` model calls): full definition body(ies),
-/// 100%-exhaustive AST/comment-filtered call sites + string-literal bindings grouped by package,
-/// optional depth-2 transitive callers, colocated + indirect tests, and applicable `AGENTS.md` files.
+/// exhaustive AST/comment-filtered code sites + string-literal bindings grouped by package,
+/// optional depth-2 transitive callers, barrel re-exports, doc mentions, direct & colocated
+/// tests, and applicable `AGENTS.md` files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolImpact {
     pub symbol: String,
@@ -376,13 +387,19 @@ pub struct SymbolImpact {
     pub transitive_callers: Vec<CallerSweep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpanded_wrappers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reexports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub docs_mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_tests: Vec<String>,
     pub colocated_tests: Vec<String>,
     pub instruction_files: Vec<String>,
 }
 
 /// Compute a complete, zero-model-call symbol impact packet in `< 400 ms` even on 97k-file repos.
 pub fn find_symbol_impact(repo: &RepoFilesystem, symbol: &str, max_sites: usize) -> SymbolImpact {
-    find_symbol_impact_depth(repo, symbol, max_sites, 1)
+    find_symbol_impact_opts(repo, symbol, max_sites, 1, 200)
 }
 
 fn is_generic_local_name(name: &str) -> bool {
@@ -450,10 +467,26 @@ pub fn find_symbol_impact_depth(
     max_sites: usize,
     depth: usize,
 ) -> SymbolImpact {
+    find_symbol_impact_opts(repo, symbol, max_sites, depth, 200)
+}
+
+/// Compute a complete symbol impact packet with full control over depth and definition line cap.
+pub fn find_symbol_impact_opts(
+    repo: &RepoFilesystem,
+    symbol: &str,
+    max_sites: usize,
+    depth: usize,
+    max_def_lines: usize,
+) -> SymbolImpact {
     let inv = repo.inventory(true, |_| {});
     let all_paths = inv.paths.unwrap_or_default();
     let total_paths = all_paths.len();
     let eligible_set: HashSet<String> = all_paths.iter().cloned().collect();
+    let doc_paths: Vec<String> = all_paths
+        .iter()
+        .filter(|p| classify_file(p, None) == FileType::Docs)
+        .cloned()
+        .collect();
     let code_paths: Vec<String> = all_paths
         .into_iter()
         .filter(|p| is_code_scannable(p))
@@ -462,15 +495,35 @@ pub fn find_symbol_impact_depth(
     let mut sweep = find_callers_in_paths(repo, &code_paths, scanned, symbol, max_sites);
     sweep.non_code_files_skipped = total_paths.saturating_sub(scanned);
 
+    // Quick parallel check for documentation files mentioning `symbol` (e.g. `docs/deploys.md`).
+    let mut docs_mentions: Vec<String> = if !symbol.trim().is_empty() && !doc_paths.is_empty() {
+        let sym_b = symbol.trim().as_bytes();
+        doc_paths
+            .par_iter()
+            .filter_map(|p| {
+                let txt = repo.read_scan_text(p, 512_000)?;
+                if txt.contains(symbol.trim()) && contains_whole_word(txt.as_bytes(), sym_b) {
+                    Some(p.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    docs_mentions.sort();
+
     // Optional depth-2 transitive callers: expand up to 12 genuine non-generic wrapper
-    // functions (excluding test files and local const bindings) in ONE single parallel pass
-    // over `code_paths`, and transparently list any remaining `unexpanded_wrappers`.
+    // functions OR constant wrappers (e.g. `const pilotEnv = ...`), bridging through private
+    // same-file helpers (e.g. `signInternalRequest -> post() -> startExperimentRun`) and
+    // excluding struct field accesses (`kind == "field"`).
     let mut transitive_callers = Vec::new();
     let mut unexpanded_wrappers = Vec::new();
     if depth >= 2 {
         let mut all_wrappers: Vec<String> = Vec::new();
         for s in &sweep.sites {
-            if s.kind != "call" {
+            if s.kind != "call" && s.kind != "reference" {
                 continue;
             }
             let p_low = s.path.to_ascii_lowercase();
@@ -486,8 +539,6 @@ pub fn find_symbol_impact_depth(
             if let Some(enc) = &s.enclosing {
                 let name = enc.split('@').next().unwrap_or(enc);
                 let short = name.rsplit(['.', ':']).next().unwrap_or(name);
-                // Require distinctive function-like identifier (length >= 6, not a generic local var,
-                // not a bare lowercase single word when it's a TS/JS const assignment).
                 let is_distinctive = short.len() >= 6
                     && short != symbol
                     && !is_generic_local_name(short)
@@ -499,8 +550,39 @@ pub fn find_symbol_impact_depth(
                         || s.path.ends_with(".c")
                         || s.path.ends_with(".h")
                         || s.path.ends_with(".rs"));
-                if is_distinctive && !all_wrappers.iter().any(|w| w == short) {
-                    all_wrappers.push(short.to_string());
+                if is_distinctive {
+                    if !all_wrappers.iter().any(|w| w == short) {
+                        all_wrappers.push(short.to_string());
+                    }
+                } else if short.len() >= 3 && short != symbol {
+                    // Intra-file private helper bridge (e.g. private `post()` calling `signInternalRequest`,
+                    // itself called by exported `startExperimentRun` & `cancelExperimentRun` in the same file!).
+                    if let Some(ftxt) = repo.read_scan_text(&s.path, MAX_CALLER_FILE_BYTES) {
+                        let f_sw = find_callers_in_paths(
+                            repo,
+                            std::slice::from_ref(&s.path),
+                            1,
+                            short,
+                            32,
+                        );
+                        for fs in &f_sw.sites {
+                            if fs.kind == "call"
+                                && let Some(outer_enc) = &fs.enclosing
+                            {
+                                let on = outer_enc.split('@').next().unwrap_or(outer_enc);
+                                let oshort = on.rsplit(['.', ':']).next().unwrap_or(on);
+                                if oshort.len() >= 6
+                                    && oshort != short
+                                    && oshort != symbol
+                                    && !is_generic_local_name(oshort)
+                                    && !all_wrappers.iter().any(|w| w == oshort)
+                                {
+                                    all_wrappers.push(oshort.to_string());
+                                }
+                            }
+                        }
+                        let _ = ftxt;
+                    }
                 }
             }
         }
@@ -541,6 +623,9 @@ pub fn find_symbol_impact_depth(
                     continue;
                 }
                 let mut w_sw = find_callers_in_paths(repo, &subset, scanned, &w, 80);
+                // Filter out struct member field accesses (`sk->foo` / `.foo`) from function caller depth-2!
+                w_sw.sites.retain(|s| s.kind != "field");
+                w_sw.total_sites = w_sw.sites.len();
                 w_sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
                 if w_sw.total_sites > 0 {
                     transitive_callers.push(w_sw);
@@ -548,6 +633,37 @@ pub fn find_symbol_impact_depth(
             }
         }
     }
+
+    // Check package barrels (`index.ts`, `mod.rs`) and `package.json` for `export *` / subpath exports
+    // re-exporting any defining file.
+    let mut reexports: Vec<String> = Vec::new();
+    for def in sweep.definitions.iter().take(4) {
+        let stem = Path::new(&def.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.is_empty() || stem == "index" {
+            continue;
+        }
+        let pkg = package_prefix(&def.path);
+        for cand in [
+            format!("{pkg}/index.ts"),
+            format!("{pkg}/src/index.ts"),
+            format!("{pkg}/package.json"),
+            format!("{pkg}/src/mod.rs"),
+            format!("{pkg}/src/lib.rs"),
+        ] {
+            if eligible_set.contains(&cand)
+                && cand != def.path
+                && let Some(txt) = repo.read_scan_text(&cand, 64_000)
+                && (txt.contains(&format!("/{stem}")) || txt.contains(&format!("\"{stem}\"")))
+                && !reexports.contains(&cand)
+            {
+                reexports.push(cand);
+            }
+        }
+    }
+    reexports.sort();
 
     // Extract full line-numbered definition bodies (up to 4 definitions/declarations).
     let mut def_excerpts = Vec::new();
@@ -560,7 +676,7 @@ pub fn find_symbol_impact_depth(
             continue;
         };
         let all_lines: Vec<&str> = text.split('\n').collect();
-        let (mut s, mut e) = (
+        let (mut s, mut full_e) = (
             def.line.saturating_sub(2).max(1),
             (def.line + 24).min(all_lines.len()),
         );
@@ -579,21 +695,30 @@ pub fn find_symbol_impact_depth(
                 .min_by_key(|u| u.range.end_line.saturating_sub(u.range.start_line))
             {
                 s = u.range.start_line;
-                e = u.range.end_line.min(u.range.start_line + 119);
+                full_e = u.range.end_line.min(all_lines.len());
             }
         }
+        let e = if max_def_lines > 0 {
+            full_e.min(s + max_def_lines.saturating_sub(1))
+        } else {
+            full_e
+        };
+        let truncated = e < full_e;
         let body = all_lines[s.saturating_sub(1)..e.min(all_lines.len())].join("\n");
         def_excerpts.push(DefinitionExcerpt {
             path: def.path.clone(),
             start_line: s,
             end_line: e.min(all_lines.len()),
+            full_end_line: full_e,
+            truncated,
             symbol: symbol.to_string(),
             source: body,
         });
     }
 
-    // Discover BOTH colocated tests AND indirect tests referencing `symbol` in code or string sites.
-    let mut test_files: HashSet<String> = HashSet::new();
+    // Separate tests that DIRECTLY reference `symbol` (code or string) from colocated module tests.
+    let mut direct_test_set: HashSet<String> = HashSet::new();
+    let mut colocated_test_set: HashSet<String> = HashSet::new();
     let affected_files: HashSet<&str> = sweep
         .sites
         .iter()
@@ -609,7 +734,7 @@ pub fn find_symbol_impact_depth(
             || low.contains("/tests/")
             || low.contains("/selftests/")
         {
-            test_files.insert((*path).to_string());
+            direct_test_set.insert((*path).to_string());
             continue;
         }
         let p = Path::new(path);
@@ -633,12 +758,14 @@ pub fn find_symbol_impact_depth(
             } else {
                 format!("{parent}/{cname}")
             };
-            if eligible_set.contains(&rel) {
-                test_files.insert(rel);
+            if eligible_set.contains(&rel) && !direct_test_set.contains(&rel) {
+                colocated_test_set.insert(rel);
             }
         }
     }
-    let mut colocated_tests: Vec<String> = test_files.into_iter().collect();
+    let mut direct_tests: Vec<String> = direct_test_set.into_iter().collect();
+    direct_tests.sort();
+    let mut colocated_tests: Vec<String> = colocated_test_set.into_iter().collect();
     colocated_tests.sort();
 
     // Discover applicable `AGENTS.md` instruction files along ancestor paths (including symlinks).
@@ -671,6 +798,9 @@ pub fn find_symbol_impact_depth(
         sweep,
         transitive_callers,
         unexpanded_wrappers,
+        reexports,
+        docs_mentions,
+        direct_tests,
         colocated_tests,
         instruction_files,
     }
@@ -717,16 +847,36 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             .collect();
         lines.push(format!("By package: {}", summary.join(", ")));
     }
-    if !impact.colocated_tests.is_empty() {
+    if !impact.direct_tests.is_empty() {
         lines.push(format!(
-            "Direct symbol tests (colocated + referencing `{}`): {}",
+            "Tests directly referencing `{}`: {}",
             impact.symbol,
-            impact.colocated_tests.join(", ")
+            impact.direct_tests.join(", ")
         ));
     } else {
         lines.push(format!(
-            "Direct symbol tests: none referencing `{}` directly (may still be covered indirectly by route/integration tests).",
+            "Tests directly referencing `{}`: none (may still be covered indirectly by route/integration tests).",
             impact.symbol
+        ));
+    }
+    if !impact.colocated_tests.is_empty() {
+        lines.push(format!(
+            "Colocated module tests (sibling files): {}",
+            impact.colocated_tests.join(", ")
+        ));
+    }
+    if !impact.reexports.is_empty() {
+        lines.push(format!(
+            "Barrel / package re-exports: {}",
+            impact.reexports.join(", ")
+        ));
+    }
+    if !impact.docs_mentions.is_empty() {
+        lines.push(format!(
+            "Docs mentioning `{}` ({} file(s)): {}",
+            impact.symbol,
+            impact.docs_mentions.len(),
+            impact.docs_mentions.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
 
@@ -749,13 +899,25 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
 
     for def in &impact.definitions {
         lines.push(String::new());
+        let trunc_hdr = if def.truncated {
+            format!(" (truncated; full declaration ends at line {})", def.full_end_line)
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "Definition \"{}\" lines {}-{}:",
-            def.path, def.start_line, def.end_line
+            "Definition \"{}\" lines {}-{}{}:",
+            def.path, def.start_line, def.end_line, trunc_hdr
         ));
         lines.push("```".into());
         for (off, l) in def.source.split('\n').enumerate() {
             lines.push(format!("{:>5} | {l}", def.start_line + off));
+        }
+        if def.truncated {
+            lines.push(format!(
+                "... (lines {}-{} omitted; pass --max-def-lines 0 for full body)",
+                def.end_line + 1,
+                def.full_end_line
+            ));
         }
         lines.push("```".into());
     }
@@ -1542,22 +1704,41 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
     if def_prefixes.iter().any(|p| trimmed.contains(p.as_str())) {
         return if is_header { "declaration" } else { "definition" };
     }
+    // Struct / object member field access (`sk->field` or `obj.field` without `(`)
+    if let Some(pos) = trimmed.find(sym) {
+        let before = &trimmed[..pos];
+        let after = &trimmed[pos + sym.len()..];
+        let is_member = before.ends_with("->") || before.ends_with('.');
+        if is_member && !after.starts_with('(') && !after.starts_with('<') {
+            return "field";
+        }
+    }
     // C function definition/declaration pattern: `int receive_fd(...)` or `static int foo(...)`
     if (path.ends_with(".c") || path.ends_with(".h"))
         && let Some(pos) = trimmed.find(&format!("{sym}("))
     {
         let before = trimmed[..pos].trim();
-        let looks_like_c_sig = !before.is_empty()
-            && !before.ends_with('=')
-            && !before.ends_with('(')
-            && !before.ends_with(',')
-            && !before.contains("return ")
-            && !before.starts_with("if")
-            && !before.starts_with("while")
-            && !before.starts_with("for")
-            && !before.ends_with("->")
-            && !before.ends_with('.');
-        if looks_like_c_sig {
+        let before_is_stmt = before == "return"
+            || before.starts_with("return ")
+            || before.starts_with("return\t")
+            || before.ends_with(" return")
+            || before.starts_with("if")
+            || before.starts_with("else")
+            || before.starts_with("while")
+            || before.starts_with("for")
+            || before.starts_with("switch")
+            || before.starts_with("case ")
+            || before.ends_with('=')
+            || before.ends_with('(')
+            || before.ends_with(',')
+            || before.ends_with('!')
+            || before.ends_with('&')
+            || before.ends_with('|')
+            || before.ends_with('?')
+            || before.ends_with(':')
+            || before.ends_with("->")
+            || before.ends_with('.');
+        if !before.is_empty() && !before_is_stmt {
             return if is_header || trimmed.ends_with(';') {
                 "declaration"
             } else {

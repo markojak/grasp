@@ -254,16 +254,30 @@ impl RepoFilesystem {
         self.protected_paths.iter().any(|prot| abs.starts_with(prot))
     }
 
-    fn is_public_env_template(name: &str) -> bool {
+    fn is_public_dot_config(name: &str) -> bool {
         let lower = name.to_ascii_lowercase();
         matches!(
             lower.as_str(),
-            ".env.example" | ".env.sample" | ".env.template" | ".dev.vars.example"
+            ".env.example"
+                | ".env.sample"
+                | ".env.template"
+                | ".dev.vars.example"
+                | ".gitward.json"
+                | ".oxlintrc.json"
+                | ".oxfmtrc.json"
+                | ".npmrc"
+                | ".nvmrc"
+                | ".markdownlint.yaml"
+                | ".markdownlint.json"
+                | ".prettierrc"
+                | ".prettierrc.json"
+                | ".eslintrc"
+                | ".eslintrc.json"
         )
     }
 
     fn is_sensitive_name(name: &str) -> bool {
-        if Self::is_public_env_template(name) {
+        if Self::is_public_dot_config(name) {
             return false;
         }
         let lower = name.to_ascii_lowercase();
@@ -361,7 +375,7 @@ impl RepoFilesystem {
         if !self.policy.hidden
             && name.starts_with('.')
             && name != ".github"
-            && !Self::is_public_env_template(name)
+            && !Self::is_public_dot_config(name)
         {
             return Err("hidden");
         }
