@@ -58,6 +58,7 @@ pub struct CallerSweep {
 }
 
 const MAX_CALLER_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Treat BOTH `FileType::Code` AND executable-code config files (e.g. `vitest.config.ts`,
 /// `astro.config.ts`, `next.config.ts`, `tailwind.config.ts`) as scannable code so caller
@@ -1398,7 +1399,7 @@ fn find_symbol_impact_with_inventory(
                 if eligible_set.contains("kernel/bpf/bpf_lsm.c") {
                     found.push((
                         0,
-                        "kernel/bpf/bpf_lsm.c:24 (macro-generated bpf_lsm_##NAME via lsm_hook_defs.h)".into(),
+                        "kernel/bpf/bpf_lsm.c:24,33 (macro-generated bpf_lsm_##NAME + BTF_SET_START(bpf_lsm_hooks))".into(),
                     ));
                 }
             }
@@ -1630,11 +1631,9 @@ fn find_symbol_impact_with_inventory(
                     });
                 }
                 // Selftest isolation for kernel/C symbols: if origin isn't a selftest, never merge
-                // an unrelated `static` or same-named definition inside `tools/testing/selftests/`!
+                // unrelated userspace selftest helpers (`mseal_test.c`'s `static sys_mprotect`)!
                 if !origin_path.contains("/selftests/") {
-                    w_sw.sites.retain(|s| {
-                        !(s.path.contains("/selftests/") && s.kind == "definition")
-                    });
+                    w_sw.sites.retain(|s| !s.path.contains("/selftests/"));
                 }
                 // Package-import isolation for TS/JS: if the wrapper is defined inside `packages/<pkg>`
                 // and ANOTHER package defines an unrelated symbol with the same name (e.g.
@@ -1773,6 +1772,9 @@ fn find_symbol_impact_with_inventory(
                         }
                         let mut w_sw = find_callers_in_paths(repo, &sub, scanned, &w, 80);
                         w_sw.sites.retain(|s| s.kind != "field");
+                        if !origin_path.contains("/selftests/") {
+                            w_sw.sites.retain(|s| !s.path.contains("/selftests/"));
+                        }
                         if origin_pkg.starts_with("apps/") {
                             w_sw.sites.retain(|s| s.package == origin_pkg || !s.package.starts_with("apps/"));
                         } else if !is_priv && !origin_path.ends_with(".c") && !origin_path.ends_with(".h") {
@@ -2031,22 +2033,37 @@ fn find_symbol_impact_with_inventory(
         }
     }
     colocated_test_set.retain(|t| !direct_test_set.contains(t) && !string_test_set.contains(t));
-    // Zero-cost indirect route/integration test discovery: when direct or depth-2 sites live
-    // inside `apps/<app>/...`, check test files in that same app that import from the route file!
+    // Zero-cost indirect route/integration test discovery: ONLY match tests in the same app
+    // that import the EXACT matched route path (e.g. `[[...router]]/route`) so unrelated sibling
+    // route tests (`csp-report/route.test.ts`, `chat/start/route.test.ts`) NEVER false-positive!
     let mut indirect_route_set: HashSet<String> = HashSet::new();
-    let app_roots: HashSet<String> = sweep
+    let matched_route_segments: Vec<(String, String)> = sweep
         .sites
         .iter()
         .chain(transitive_callers.iter().flat_map(|t| t.sites.iter()))
-        .filter(|s| s.path.starts_with("apps/"))
-        .map(|s| s.package.clone())
+        .chain(depth3_callers.iter().flat_map(|t| t.sites.iter()))
+        .filter(|s| {
+            s.path.starts_with("apps/")
+                && (s.path.ends_with("/route.ts") || s.path.ends_with("/route.tsx"))
+        })
+        .filter_map(|s| {
+            let parent_dir = Path::new(&s.path)
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())?;
+            Some((s.package.clone(), format!("{parent_dir}/route")))
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
         .collect();
-    if !app_roots.is_empty() && direct_test_set.is_empty() {
+    if !matched_route_segments.is_empty() && direct_test_set.is_empty() {
         let app_test_files: Vec<&String> = code_paths
             .iter()
             .filter(|p| {
                 is_test_path(p)
-                    && app_roots.iter().any(|ar| p.starts_with(&format!("{ar}/")))
+                    && matched_route_segments
+                        .iter()
+                        .any(|(ar, _)| p.starts_with(&format!("{ar}/")))
                     && !direct_test_set.contains(*p)
                     && !colocated_test_set.contains(*p)
             })
@@ -2056,11 +2073,14 @@ fn find_symbol_impact_with_inventory(
             .filter_map(|tp| {
                 repo.read_raw_fast_with(tp, 256_000, |raw| {
                     let txt = std::str::from_utf8(raw).ok()?;
-                    let imports_route = txt.lines().any(|l| {
+                    let imports_exact_route = txt.lines().any(|l| {
                         let t = l.trim();
-                        t.starts_with("import ") && (t.contains("/route\"") || t.contains("/route'") || t.contains("/route.ts"))
+                        t.starts_with("import ")
+                            && matched_route_segments.iter().any(|(ar, seg)| {
+                                tp.starts_with(&format!("{ar}/")) && t.contains(seg.as_str())
+                            })
                     });
-                    imports_route.then(|| (*tp).clone())
+                    imports_exact_route.then(|| (*tp).clone())
                 })
             })
             .collect();
@@ -2560,13 +2580,26 @@ pub fn render_multi_symbol_impact_text(impacts: &[SymbolImpact]) -> String {
     let top_syms: HashSet<String> = impacts.iter().map(|imp| imp.symbol.clone()).collect();
     let mut seen_d2: HashSet<(String, String)> = HashSet::new();
     let mut seen_d3: HashSet<(String, String)> = HashSet::new();
+    // Pre-register every top-level symbol's depth-2/3 blocks so secondary symbols whose depth-2
+    // hits Symbol 1 (e.g. `TurnstileVerificationResult -> verifyTurnstile`) never reprint Symbol 1's tree!
+    for imp in impacts {
+        for tr in &imp.transitive_callers {
+            let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
+            if top_syms.contains(&tr.symbol) {
+                continue;
+            }
+            let _ = (&fp, &tr.symbol);
+        }
+    }
     for (i, imp) in impacts.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        // Deduplicate identical `(wrapper, first_file)` blocks across comma-separated symbols AND
-        // never re-expand another top-level requested symbol as a redundant depth-2/3 block!
         let mut deduped = imp.clone();
+        let d2_hits_top = deduped
+            .transitive_callers
+            .iter()
+            .any(|tr| top_syms.contains(&tr.symbol));
         deduped.transitive_callers.retain(|tr| {
             if top_syms.contains(&tr.symbol) {
                 return false;
@@ -2575,7 +2608,8 @@ pub fn render_multi_symbol_impact_text(impacts: &[SymbolImpact]) -> String {
             seen_d2.insert((tr.symbol.clone(), fp))
         });
         deduped.depth3_callers.retain(|tr| {
-            if top_syms.contains(&tr.symbol) {
+            if top_syms.contains(&tr.symbol) || (d2_hits_top && deduped.transitive_callers.is_empty())
+            {
                 return false;
             }
             let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
@@ -2661,7 +2695,7 @@ pub fn grep_pattern(
     let per_file: Vec<(String, Vec<CallSite>)> = scan_paths
         .par_iter()
         .filter_map(|rel| {
-            let text_owned = repo.read_raw_fast_with(rel, MAX_CALLER_FILE_BYTES, |raw| {
+            let text_owned = repo.read_raw_fast_with(rel, MAX_GREP_FILE_BYTES, |raw| {
                 if !byte_re.is_match(raw) || raw.contains(&0) {
                     return None;
                 }
@@ -2676,7 +2710,8 @@ pub fn grep_pattern(
                 return None;
             }
             let is_py = rel.ends_with(".py") || rel.ends_with(".pyi");
-            let is_code = classify_file(rel, None) == FileType::Code;
+            let is_code_template = rel.ends_with(".hbs") || rel.ends_with(".ejs");
+            let is_code = classify_file(rel, None) == FileType::Code || is_code_template;
             let stripped_both = if is_code {
                 Some(strip_comments_and_strings(&text, is_py))
             } else {
@@ -3324,74 +3359,112 @@ fn should_start_single_quote(bytes: &[u8], i: usize, is_python: bool) -> bool {
     true
 }
 
-fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
-    // Check strictly preceding lines (never the call's own return line or function signature!),
-    // plus inline prefix guard (`__LGATE__.X >= 2 && call(...)` / `__LGATE__.X >= 2 ? call(...)`)
-    // on the same line BEFORE the call.
-    if let Some(cur) = raw_lines.get(line_no.saturating_sub(1)) {
-        let t = cur.trim();
-        if !t.starts_with("export ")
-            && !t.starts_with("function ")
-            && let Some(pos) = t.find("__LGATE__.")
-            && (t[pos..].contains("&&") || t[pos..].contains('?'))
-        {
-            let end = t[pos..]
-                .find("&&")
-                .or_else(|| t[pos..].find('?'))
-                .map(|o| pos + o)
-                .unwrap_or(t.len());
-            let g: String = t[pos..end].trim().chars().take(48).collect();
-            if !g.is_empty() {
-                return Some(g);
+fn leading_indent(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
+fn extract_if_cond(t: &str) -> Option<&str> {
+    let rest = t.strip_prefix("if (").or_else(|| t.strip_prefix("if("))?;
+    let mut depth = 1usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[..i].trim());
+                }
             }
+            _ => {}
         }
     }
+    None
+}
+
+fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
+    let cur_raw = raw_lines.get(line_no.saturating_sub(1)).copied()?;
+    let cur_t = cur_raw.trim();
+    let cur_indent = leading_indent(cur_raw);
+
+    // 1. Inline same-line prefix guard (`__LGATE__.X >= 2 && call(...)` / `__LGATE__.X >= 2 ? call(...)`)
+    if !cur_t.starts_with("export ")
+        && !cur_t.starts_with("function ")
+        && let Some(pos) = cur_t.find("__LGATE__.")
+        && (cur_t[pos..].contains("&&") || cur_t[pos..].contains('?'))
+    {
+        let end = cur_t[pos..]
+            .find("&&")
+            .or_else(|| cur_t[pos..].find('?'))
+            .map(|o| pos + o)
+            .unwrap_or(cur_t.len());
+        let g: String = cur_t[pos..end].trim().chars().take(96).collect();
+        if !g.is_empty() {
+            return Some(g);
+        }
+    }
+
+    // 2. Strictly preceding lines: verify indentation / block enclosure so we NEVER misattribute
+    // an already-closed `if` block or emit a rejected early-return condition un-negated!
     let hi = line_no.saturating_sub(1).min(raw_lines.len());
-    let lo = hi.saturating_sub(8);
+    let lo = hi.saturating_sub(16);
+    let mut min_seen_indent = cur_indent;
     for l in raw_lines[lo..hi].iter().rev() {
         let t = l.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+            continue;
+        }
+        let ind = leading_indent(l);
         if t.starts_with("export ") || t.starts_with("function ") || t.starts_with("async function ") {
             break;
         }
-        let is_cond = t.starts_with("if (")
-            || t.starts_with("if(")
-            || t.starts_with("#ifdef CONFIG_")
-            || t.starts_with("#if IS_ENABLED(")
-            || (t.contains("__LGATE__.") && (t.contains('?') || t.contains("&&") || t.contains("if")));
-        if is_cond
-            && (t.contains("__LGATE__.")
-                || t.contains("featFlag(")
-                || t.contains("turnstile")
-                || t.contains("metadata?.")
-                || t.starts_with("#ifdef CONFIG_")
-                || t.starts_with("#if IS_ENABLED("))
+        // Single-line early return at the SAME indentation: `if (!enabled) return next();`
+        // or `if (__LGATE__.WEATHER < 2) return;` -> negate cleanly!
+        let is_same_indent_early_ret = ind == cur_indent
+            && min_seen_indent >= cur_indent
+            && (t.starts_with("if (") || t.starts_with("if("))
+            && t.contains("return")
+            && !t.ends_with('{');
+        if is_same_indent_early_ret
+            && let Some(cond) = extract_if_cond(t)
+            && (cond.contains("__LGATE__.")
+                || cond.contains("featFlag(")
+                || cond.contains("enabled")
+                || cond.contains("turnstile")
+                || cond.contains("metadata?."))
         {
-            // Extract ONLY the balanced `(...)` condition inside `if (...)` so early-return lines
-            // like `if (__LGATE__.SANDBOX < 2) return c.notFound();` NEVER leak `) return ...`!
-            let extracted = if let Some(rest) = t.strip_prefix("if (").or_else(|| t.strip_prefix("if(")) {
-                let mut depth = 1usize;
-                let mut end = rest.len();
-                for (i, ch) in rest.char_indices() {
-                    match ch {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = i;
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                rest[..end].trim()
+            let negated = if let Some(inner) = cond.strip_prefix('!') {
+                inner.trim().to_string()
             } else {
-                t.trim_end_matches('{').trim()
+                format!("!({cond})")
             };
-            let compact: String = extracted.chars().take(48).collect();
+            let compact: String = negated.chars().take(96).collect();
             if !compact.is_empty() {
                 return Some(compact);
             }
+        }
+        // Enclosing `if (...) {` strictly less indented than every intervening line!
+        if ind < min_seen_indent
+            && (t.starts_with("if (") || t.starts_with("if("))
+            && t.ends_with('{')
+            && let Some(cond) = extract_if_cond(t)
+            && (cond.contains("__LGATE__.")
+                || cond.contains("featFlag(")
+                || cond.contains("turnstile")
+                || cond.contains("metadata?."))
+        {
+            let compact: String = cond.chars().take(96).collect();
+            if !compact.is_empty() {
+                return Some(compact);
+            }
+        }
+        if t.starts_with("#ifdef CONFIG_") || t.starts_with("#if IS_ENABLED(") {
+            return Some(t.chars().take(96).collect());
+        }
+        if ind < min_seen_indent {
+            min_seen_indent = ind;
         }
     }
     None

@@ -395,6 +395,9 @@ enum Commands {
         /// Cap matches printed by `--grep` (0 = unlimited, default 0)
         #[arg(long, default_value_t = 0)]
         max_matches: usize,
+        /// Show all comment-only mentions (even when > 5)
+        #[arg(long)]
+        comments: bool,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
@@ -740,6 +743,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 grep_pat,
                 docs,
                 max_matches,
+                comments,
                 format,
                 policy,
             } => {
@@ -810,6 +814,22 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     OutputFormat::Text => {
                         let mut buf =
                             grasp_core::callers::render_multi_symbol_impact_text(&impacts);
+                        if comments {
+                            for imp in &impacts {
+                                if imp.sweep.comment_sites.len() > 5 {
+                                    buf.push_str(&format!(
+                                        "\nAll comment mentions for `{}` ({} filtered):\n",
+                                        imp.symbol, imp.sweep.comment_mentions_filtered
+                                    ));
+                                    for c in &imp.sweep.comment_sites {
+                                        buf.push_str(&format!(
+                                            "  {}:{} (comment): {}\n",
+                                            c.path, c.line, c.snippet
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         if let Some(g) = &extra_grep {
                             buf.push('\n');
                             buf.push_str(&grasp_core::callers::render_grep_result_text(g));
