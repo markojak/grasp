@@ -444,6 +444,13 @@ pub fn render_result_text(
         // Strictly respect `fair_quota` in Pass 1 (always allowing the single #1 block even if
         // slightly larger than fair_quota) so later files NEVER starve to `source omitted`;
         // additional blocks from large core files get filled in Pass 2 by global score order.
+        // Give the #1 ranked primary file 1.6x fair quota so its core functions (e.g.
+        // entry point + fallback splitter) fit together without starving lower-ranked files.
+        let file_quota = if fi == 0 && fair_quota != usize::MAX {
+            fair_quota.saturating_mul(16) / 10
+        } else {
+            fair_quota
+        };
         for (rank_in_file, bi) in order.into_iter().enumerate() {
             let bytes = blocks[bi].1.len();
             let src_ref = blocks[bi].1.as_str();
@@ -464,7 +471,7 @@ pub fn render_result_text(
             if rank_in_file >= 2 && used_in_file > 0 && block_scores[fi][bi] < 31.0 {
                 continue;
             }
-            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= fair_quota) {
+            if bytes <= remaining && (used_in_file == 0 || used_in_file + bytes <= file_quota) {
                 kept_flags[fi][bi] = true;
                 used_in_file += bytes;
                 if remaining != usize::MAX {
