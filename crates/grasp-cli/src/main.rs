@@ -618,14 +618,78 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 let fs_policy = policy.into_policy()?;
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
-                let sweep = grasp_core::callers::find_callers(&repo, &symbol, max_sites);
+                let syms: Vec<&str> = symbol
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let inv = repo.inventory(true, |_| {});
+                let all_paths = inv.paths.unwrap_or_default();
+                let total_paths = all_paths.len();
+                let code_paths: Vec<String> = all_paths
+                    .into_iter()
+                    .filter(|p| grasp_core::callers::is_code_scannable(p))
+                    .collect();
+                let scanned = code_paths.len();
+                let mut sweeps: Vec<grasp_core::callers::CallerSweep> = syms
+                    .iter()
+                    .map(|s| {
+                        let mut sw = grasp_core::callers::find_callers_in_paths(
+                            &repo, &code_paths, scanned, s, max_sites,
+                        );
+                        sw.non_code_files_skipped = total_paths.saturating_sub(scanned);
+                        sw
+                    })
+                    .collect();
+                let all_empty = sweeps
+                    .iter()
+                    .all(|sw| sw.total_sites == 0 && sw.string_sites.is_empty());
                 let out = match format {
-                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&sweep)?),
-                    OutputFormat::Grep => grasp_core::callers::render_caller_sweep_grep(&sweep),
-                    OutputFormat::Text => grasp_core::callers::render_caller_sweep_text(&sweep),
+                    OutputFormat::Json => {
+                        if sweeps.len() == 1 {
+                            format!("{}\n", serde_json::to_string_pretty(&sweeps[0])?)
+                        } else {
+                            format!("{}\n", serde_json::to_string_pretty(&sweeps)?)
+                        }
+                    }
+                    OutputFormat::Grep => {
+                        let mut buf = String::new();
+                        for sw in &sweeps {
+                            buf.push_str(&grasp_core::callers::render_caller_sweep_grep(sw));
+                        }
+                        buf
+                    }
+                    OutputFormat::Text => {
+                        let mut buf = String::new();
+                        for (i, sw) in sweeps.iter_mut().enumerate() {
+                            if i > 0 {
+                                buf.push('\n');
+                            }
+                            buf.push_str(&grasp_core::callers::render_caller_sweep_text(sw));
+                            if sw.total_sites == 0 && sw.string_sites.is_empty() {
+                                let sugg = grasp_core::callers::suggest_similar_symbols(
+                                    &repo,
+                                    &code_paths,
+                                    &sw.symbol,
+                                    sw,
+                                );
+                                if !sugg.is_empty() {
+                                    buf.push_str(&format!(
+                                        "Did you mean: {}?\n",
+                                        sugg.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                        buf
+                    }
                 };
                 write_stdout_clean(&out)?;
-                Ok(ExitCode::SUCCESS)
+                Ok(if all_empty {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                })
             }
             Commands::Impact {
                 symbol,
