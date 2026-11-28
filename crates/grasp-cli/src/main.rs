@@ -379,9 +379,15 @@ enum Commands {
         /// Maximum lines to show per definition body (0 = unlimited; default 200)
         #[arg(long, default_value_t = 200)]
         max_def_lines: usize,
-        /// Optional accompanying regex pattern to also sweep across text/template/JSON files (e.g. `--grep 'cf-turnstile-response'`)
+        /// Optional accompanying regex pattern to also sweep across text/template/JSON/config files (e.g. `--grep 'cf-turnstile-response'`)
         #[arg(long = "grep", value_name = "PATTERN")]
         grep_pat: Option<String>,
+        /// Also include documentation files (`*.md`, `*.rst`) in `--grep` sweeps
+        #[arg(long)]
+        docs: bool,
+        /// Cap matches printed by `--grep` (0 = unlimited, default 0)
+        #[arg(long, default_value_t = 0)]
+        max_matches: usize,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
@@ -628,6 +634,8 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 depth,
                 max_def_lines,
                 grep_pat,
+                docs,
+                max_matches,
                 format,
                 policy,
             } => {
@@ -640,25 +648,25 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                let impacts: Vec<grasp_core::callers::SymbolImpact> = syms
-                    .iter()
-                    .map(|s| {
-                        grasp_core::callers::find_symbol_impact_opts(
-                            &repo,
-                            s,
-                            max_sites,
-                            depth,
-                            max_def_lines,
-                        )
-                    })
-                    .collect();
+                let impacts = grasp_core::callers::find_multi_symbol_impact(
+                    &repo,
+                    &syms,
+                    max_sites,
+                    depth,
+                    max_def_lines,
+                );
                 let extra_grep = match grep_pat {
                     Some(pat) => Some(
-                        grasp_core::callers::grep_pattern(&repo, &pat, false, false, 120)
+                        grasp_core::callers::grep_pattern(&repo, &pat, false, docs, max_matches)
                             .map_err(|e| anyhow!("invalid --grep pattern `{pat}`: {e}"))?,
                     ),
                     None => None,
                 };
+                let all_empty = impacts.iter().all(|im| {
+                    im.definitions.is_empty()
+                        && im.sweep.total_sites == 0
+                        && im.sweep.string_sites.is_empty()
+                }) && extra_grep.as_ref().is_none_or(|g| g.total_matches == 0);
                 let out = match format {
                     OutputFormat::Json => {
                         if impacts.len() == 1 && extra_grep.is_none() {
@@ -684,13 +692,8 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         buf
                     }
                     OutputFormat::Text => {
-                        let mut buf = String::new();
-                        for (i, imp) in impacts.iter().enumerate() {
-                            if i > 0 {
-                                buf.push('\n');
-                            }
-                            buf.push_str(&grasp_core::callers::render_symbol_impact_text(imp));
-                        }
+                        let mut buf =
+                            grasp_core::callers::render_multi_symbol_impact_text(&impacts);
                         if let Some(g) = &extra_grep {
                             buf.push('\n');
                             buf.push_str(&grasp_core::callers::render_grep_result_text(g));
@@ -699,7 +702,11 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     }
                 };
                 write_stdout_clean(&out)?;
-                Ok(ExitCode::SUCCESS)
+                Ok(if all_empty {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::SUCCESS
+                })
             }
             Commands::Grep {
                 pattern,

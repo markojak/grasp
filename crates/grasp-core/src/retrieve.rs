@@ -369,8 +369,8 @@ where
     let mut all_code_paths: Vec<String> = Vec::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
-            let seed_budget = if options.fast { 12 } else { HYBRID_FILE_SEEDS };
-            let dir_budget = if options.fast { 3 } else { HYBRID_CONCEPTUAL_DIRS };
+            let seed_budget = if options.fast { 16 } else { HYBRID_FILE_SEEDS };
+            let dir_budget = if options.fast { 4 } else { HYBRID_CONCEPTUAL_DIRS };
             let plan = build_hybrid_plan(
                 &repo,
                 &options.query,
@@ -1266,13 +1266,9 @@ where
         };
         c.score + adj
     };
-    // If Stage 1 admitted zero files even though literal code identifiers from the query
-    // matched files in the repo, surface up to 5 top lexical seeds rather than returning an
-    // opaque empty result (keeps behavior transparent without pretending high confidence).
-    if candidates.is_empty()
-        && !bm25_fallback_seeds.is_empty()
-        && !crate::callers::extract_literal_identifiers(&options.query).is_empty()
-    {
+    // If Stage 1 admitted zero files despite strong BM25 seeds (e.g. in `--fast` mode or on
+    // unfamiliar vocabulary), surface up to 5 top lexical seeds rather than an opaque empty result.
+    if candidates.is_empty() && !bm25_fallback_seeds.is_empty() {
         for (p, h) in bm25_fallback_seeds.iter().take(5) {
             candidates.insert(
                 p.clone(),

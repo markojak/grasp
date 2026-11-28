@@ -514,6 +514,34 @@ impl RepoFilesystem {
     /// not excluded by `.gitignore` or hidden/protected rules, explicitly ignoring `--only` and
     /// `--exclude-types` filters so `--only code` never hides repository rules.
     /// Safely follows in-repository symlinks (e.g. `AGENTS.md -> .agents/AGENTS.md` or `README`).
+    /// Resolve the actual on-disk relative path (preserving case such as `agents.md` vs `AGENTS.md`
+    /// on case-insensitive macOS APFS) if an instruction file exists in `dir_rel`.
+    pub fn resolve_instruction_file_in_dir(&self, dir_rel: &str) -> Option<String> {
+        let dir_abs = if dir_rel.is_empty() {
+            self.root.clone()
+        } else {
+            self.resolve_rel(dir_rel)?.0
+        };
+        let entries = fs::read_dir(&dir_abs).ok()?;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("AGENTS.md") {
+                let rel = if dir_rel.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir_rel}/{name}")
+                };
+                if self.lookup_instruction_file(&rel).unwrap_or(false) {
+                    return Some(rel);
+                }
+            }
+        }
+        None
+    }
+
     pub fn lookup_instruction_file(&self, rel: &str) -> Result<bool, &'static str> {
         let Some((abs, norm)) = self.resolve_rel(rel) else {
             return Ok(false);
