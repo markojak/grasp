@@ -1835,9 +1835,13 @@ fn find_symbol_impact_with_inventory(
                         let wrapper_takes_meta = repo
                             .read_scan_text(&origin_path, 256_000)
                             .is_some_and(|ot| {
-                                ot.lines().any(|l| {
-                                    l.contains(&w)
-                                        && (l.contains("metadata") || l.contains("options"))
+                                let lv: Vec<&str> = ot.split('\n').collect();
+                                lv.iter().enumerate().any(|(li, l)| {
+                                    (l.contains(&format!("function {w}"))
+                                        || l.contains(&format!("const {w}")))
+                                        && lv[li..(li + 6).min(lv.len())]
+                                            .iter()
+                                            .any(|sl| sl.contains("metadata") || sl.contains("options"))
                                 })
                             });
                         if let Some(key) = &cond_key
