@@ -1750,16 +1750,23 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
 
 pub fn render_multi_symbol_impact_text(impacts: &[SymbolImpact]) -> String {
     let mut buf = String::new();
-    let mut seen_d2: HashSet<String> = HashSet::new();
+    let mut seen_d2: HashSet<(String, String)> = HashSet::new();
+    let mut seen_d3: HashSet<(String, String)> = HashSet::new();
     for (i, imp) in impacts.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        // Deduplicate shared depth-2 wrapper blocks across comma-separated symbols (~40% smaller!).
+        // Deduplicate identical `(wrapper, first_file)` blocks across comma-separated symbols
+        // while preserving distinct same-named local wrappers in different apps (e.g. office-dash vs americabydesign-gov)!
         let mut deduped = imp.clone();
-        deduped
-            .transitive_callers
-            .retain(|tr| seen_d2.insert(tr.symbol.clone()));
+        deduped.transitive_callers.retain(|tr| {
+            let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
+            seen_d2.insert((tr.symbol.clone(), fp))
+        });
+        deduped.depth3_callers.retain(|tr| {
+            let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
+            seen_d3.insert((tr.symbol.clone(), fp))
+        });
         buf.push_str(&render_symbol_impact_text(&deduped));
     }
     buf
