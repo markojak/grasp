@@ -277,10 +277,17 @@ pub fn find_callers_in_paths(
                 .filter(|&l| {
                     let raw = raw_lines.get(l - 1).copied().unwrap_or("").trim();
                     let low = raw.to_ascii_lowercase();
-                    // Exclude plain log messages (`console.warn("foo: ...")`) from dynamic contract bindings!
+                    // Exclude plain log messages (`console.warn("foo: ...")`) and test-suite titles
+                    // (`describe("foo", ...)`, `it("...", ...)`, `test("...", ...)`) from dynamic bindings!
                     !(low.starts_with("console.")
                         || low.starts_with("logger.")
                         || low.starts_with("log.")
+                        || low.starts_with("describe(")
+                        || low.starts_with("describe.")
+                        || low.starts_with("it(")
+                        || low.starts_with("it.")
+                        || low.starts_with("test(")
+                        || low.starts_with("test.")
                         || low.contains("console.warn(")
                         || low.contains("console.error(")
                         || low.contains("console.log("))
@@ -2548,15 +2555,16 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
                 .iter()
                 .filter(|s| s.kind != "definition" && s.kind != "declaration")
                 .count();
-            let is_kernel_syscall = tr.symbol.starts_with("sys_")
+            let is_kernel_entry = tr.symbol.starts_with("sys_")
                 || tr.symbol.starts_with("ksys_")
                 || tr.symbol.starts_with("compat_sys_")
                 || tr.symbol.starts_with("compat_ksys_")
                 || tr.symbol.starts_with("__se_sys_")
-                || tr.symbol.starts_with("__do_sys_");
+                || tr.symbol.starts_with("__do_sys_")
+                || tr.sites.iter().any(|s| s.path.starts_with("arch/") && s.path.ends_with(".c"));
             let dead_note = if non_def_calls == 0
                 && tr.reachability_note.is_none()
-                && !is_kernel_syscall
+                && !is_kernel_entry
             {
                 " — 0 external callers (possibly dead code)"
             } else {
@@ -3449,25 +3457,9 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
     let cur_t = cur_raw.trim();
     let cur_indent = leading_indent(cur_raw);
 
-    // 1. Inline same-line prefix guard (`__LGATE__.X >= 2 && call(...)` / `__LGATE__.X >= 2 ? call(...)`)
-    if !cur_t.starts_with("export ")
-        && !cur_t.starts_with("function ")
-        && let Some(pos) = cur_t.find("__LGATE__.")
-        && (cur_t[pos..].contains("&&") || cur_t[pos..].contains('?'))
-    {
-        let end = cur_t[pos..]
-            .find("&&")
-            .or_else(|| cur_t[pos..].find('?'))
-            .map(|o| pos + o)
-            .unwrap_or(cur_t.len());
-        let g: String = cur_t[pos..end].trim().chars().take(96).collect();
-        if !g.is_empty() {
-            return Some(g);
-        }
-    }
-
-    // 2. Strictly preceding lines: verify indentation / block enclosure so we NEVER misattribute
-    // an already-closed `if` block or emit a rejected early-return condition un-negated!
+    // 1. Check strictly preceding enclosing `if (...) {` / negated early-return lines FIRST so
+    // an outer `if (__LGATE__.WORKBENCH >= 2 || __LGATE__.VA >= 2)` wins over an inner argument
+    // ternary like `vaServerFeat({ flag: __LGATE__.VA >= 2 ? featFlag : () => true })`!
     let hi = line_no.saturating_sub(1).min(raw_lines.len());
     let lo = hi.saturating_sub(16);
     let mut min_seen_indent = cur_indent;
@@ -3480,8 +3472,6 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
         if t.starts_with("export ") || t.starts_with("function ") || t.starts_with("async function ") {
             break;
         }
-        // Single-line early return at the SAME indentation: `if (!enabled) return next();`
-        // or `if (__LGATE__.WEATHER < 2) return;` -> negate cleanly!
         let is_same_indent_early_ret = ind == cur_indent
             && min_seen_indent >= cur_indent
             && (t.starts_with("if (") || t.starts_with("if("))
@@ -3505,7 +3495,6 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
                 return Some(compact);
             }
         }
-        // Enclosing `if (...) {` strictly less indented than every intervening line!
         if ind < min_seen_indent
             && (t.starts_with("if (") || t.starts_with("if("))
             && t.ends_with('{')
@@ -3525,6 +3514,27 @@ fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
         }
         if ind < min_seen_indent {
             min_seen_indent = ind;
+        }
+    }
+
+    // 2. Fallback: inline same-line prefix guard ONLY when `__LGATE__.` appears BEFORE the call
+    // (`if (__LGATE__.X >= 2 && call(...))` or `__LGATE__.X >= 2 ? call(...)`, NOT inside an arg)!
+    if !cur_t.starts_with("export ")
+        && !cur_t.starts_with("function ")
+        && let Some(pos) = cur_t.find("__LGATE__.")
+    {
+        let before_lgate = &cur_t[..pos];
+        let inside_arg = before_lgate.contains('{') || before_lgate.contains(':');
+        if !inside_arg && (cur_t[pos..].contains("&&") || cur_t[pos..].contains('?')) {
+            let end = cur_t[pos..]
+                .find("&&")
+                .or_else(|| cur_t[pos..].find('?'))
+                .map(|o| pos + o)
+                .unwrap_or(cur_t.len());
+            let g: String = cur_t[pos..end].trim().chars().take(96).collect();
+            if !g.is_empty() {
+                return Some(g);
+            }
         }
     }
     None

@@ -409,7 +409,7 @@ enum Commands {
         pattern: String,
         /// Target repository directory (defaults to current working directory)
         root: Option<PathBuf>,
-        /// Only return matches in executable code (skip strings and comments)
+        /// Only return matches in executable code and interpolated template literals (skip plain strings and comments)
         #[arg(long)]
         code_only: bool,
         /// Also search documentation files (`*.md`, `*.rst`, etc.)
