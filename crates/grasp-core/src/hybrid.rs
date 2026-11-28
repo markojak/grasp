@@ -279,8 +279,9 @@ pub fn build_hybrid_plan(
             .then_with(|| a.1.cmp(&b.1))
     });
 
-    // Drop near-zero lexical noise tails (< 12% of the best BM25 score) once at least 8
-    // genuine matches exist so medium repos don't burn model calls on unrelated files.
+    // Drop near-zero lexical noise tails (< 12% of the best BM25 score) on small/medium repos
+    // (<= 120 files) so unrelated files don't waste Stage-1 calls; large monorepos keep full
+    // candidate depth into Pass 2 Tree-sitter symbol reranking.
     let q_low_seeds = query.to_ascii_lowercase();
     let asks_deploy_ci = q_low_seeds.contains("deploy")
         || q_low_seeds.contains("staging")
@@ -289,7 +290,7 @@ pub fn build_hybrid_plan(
         || q_low_seeds.contains("branch")
         || q_low_seeds.contains("pipeline")
         || q_low_seeds.contains("wrangler");
-    if scored.len() > 8 {
+    if total_files <= 120 && scored.len() > 8 {
         let best_bm25 = scored[0].0;
         if best_bm25 > 0.0 {
             let floor = best_bm25 * 0.12;

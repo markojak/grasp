@@ -1611,7 +1611,7 @@ where
                     )]);
                 }
                 let max_groups = if strategy == RetrievalStrategy::Hybrid {
-                    Some(if rank < 4 { 3 } else { 2 })
+                    Some(if rank < 4 { 4 } else { 2 })
                 } else {
                     None
                 };
@@ -1942,7 +1942,7 @@ where
                 MAX_FILES_SECONDARY_PKG
             };
             let cnt = pkg_counts.entry(pkg).or_insert(0);
-            if *cnt < cap {
+            if *cnt < cap || f.score >= 0.88 {
                 *cnt += 1;
                 primary.push(f);
             } else {
