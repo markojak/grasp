@@ -359,6 +359,7 @@ where
     let mut promoted_orchestrators: HashSet<String> = HashSet::new();
     let mut lexical_match_files = 0usize;
     let mut caller_sweeps: Vec<crate::callers::CallerSweep> = Vec::new();
+    let mut all_discover_raw: HashMap<String, f64> = HashMap::new();
     match strategy {
         RetrievalStrategy::Hybrid => {
             let plan = build_hybrid_plan(
@@ -469,6 +470,12 @@ where
                 let classified = score_navigation_items(seed_nav_items, None, &mut nav_ctx).await;
 
                 for (item, score) in classified {
+                    if let NavigationPayload::File { .. } = item.payload {
+                        all_discover_raw
+                            .entry(item.path.clone())
+                            .and_modify(|s| *s = s.max(score))
+                            .or_insert(score);
+                    }
                     if let NavigationPayload::File { .. } = item.payload
                         && score > thresholds.admit
                         && let Some(hash) = file_hashes.get(&item.path)
@@ -703,6 +710,12 @@ where
                         let n_classified =
                             score_navigation_items(neighbor_items, None, &mut nav_ctx).await;
                         for (item, score) in n_classified {
+                            if let NavigationPayload::File { .. } = item.payload {
+                                all_discover_raw
+                                    .entry(item.path.clone())
+                                    .and_modify(|s| *s = s.max(score))
+                                    .or_insert(score);
+                            }
                             if score > thresholds.admit
                                 && let Some(hash) = file_hashes.get(&item.path)
                             {
@@ -1296,6 +1309,7 @@ where
                 path: c.path.clone(),
                 content_hash: c.content_hash.clone(),
                 score: c.score,
+                raw_score: None,
                 priority: None,
                 roles: Vec::new(),
                 selected: Vec::new(),
@@ -2099,6 +2113,7 @@ where
                 path,
                 content_hash,
                 score: synth_score,
+                raw_score: None,
                 priority: None,
                 roles: Vec::new(),
                 selected: Vec::new(),
@@ -2276,6 +2291,11 @@ where
         })
         .collect();
 
+    let calibrator = match evaluator.profile().protocol {
+        crate::config::ProtocolKind::SystemOne => crate::calibrate::BetaCalibrator::systemone_default(),
+        crate::config::ProtocolKind::OpenAiChat => crate::calibrate::BetaCalibrator::identity(),
+    };
+
     for fe in &mut final_files {
         // Zero-cost intra- & cross-file call-graph closure on files with Stage 3 excerpts.
         if !fe.excerpts.is_empty() && !fe.source_omitted {
@@ -2299,12 +2319,24 @@ where
                 &query_terms,
             );
         }
-        fe.score = round4(fe.score);
+        let raw_s = round4(fe.score);
+        fe.raw_score = Some(raw_s);
+        fe.score = round4(calibrator.calibrate(raw_s));
         fe.priority = fe.priority.map(round4);
         for l in &mut fe.leads {
             l.score = round4(l.score);
         }
     }
+
+    let mut calibrated_discover_scores: Vec<(String, f64)> = all_discover_raw
+        .into_iter()
+        .map(|(p, r)| (p, round4(calibrator.calibrate(r))))
+        .collect();
+    calibrated_discover_scores.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     // Attach compact zero-cost excerpts around the highest query- & cross-file-symbol-matching
     // window inside the top declaration (or YAML/config file) for files without Stage 3 excerpts:
@@ -2585,6 +2617,7 @@ where
         omitted_candidates,
         lexical_match_files,
         caller_sweeps,
+        calibrated_discover_scores,
         repository_context: repo_ctx,
         issues: issue_list,
         warnings: metrics.cache_issues,

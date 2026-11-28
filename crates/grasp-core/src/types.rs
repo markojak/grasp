@@ -88,6 +88,8 @@ pub struct FileEvidence {
     pub path: String,
     pub content_hash: String,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<f64>,
     pub roles: Vec<String>,
@@ -151,6 +153,8 @@ pub struct RetrievalResult {
     pub lexical_match_files: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_sweeps: Vec<crate::callers::CallerSweep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calibrated_discover_scores: Vec<(String, f64)>,
     pub repository_context: RepositoryContext,
     pub issues: Vec<IssueCount>,
     pub warnings: Vec<IssueCount>,

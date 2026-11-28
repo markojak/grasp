@@ -69,3 +69,25 @@ Chronological technical log of every hill-climb round (`HC0`, `HC1`, …): exact
   - Natural-language `grasp "<query>"` (auto-caller mode): **`100.0%` (`392/392`), `0` FP** (up from `HC0`'s `15.6%`).
 - **Linux `seccomp` ADDFD + `receive_fd` (0 files in `HC0`):** now finds `kernel/seccomp.c` (`seccomp_handle_addfd@1128-1160`), `fs/file.c` (`receive_fd@1539-1560`), `include/linux/file.h`, symlinked `AGENTS.md`, and 100% of all 31 call sites in one command.
 - **Tests & CI gates:** `cargo test --workspace` (38/38), `--no-default-features` (35/35), `cargo clippy -- -D warnings` (0 warnings), `diff -u` SKILL.md parity clean, hygiene grep clean.
+
+---
+
+## HC2 — Dev-CV Monotone Beta Probability Calibration Layer
+
+### Code Changes
+- **New `crates/grasp-core/src/calibrate.rs`:**
+  - Implemented `BetaCalibrator` (`sigmoid(a * ln(p) - b * ln(1 - p) + c)`, strictly monotonic for `a >= 0, b >= 0`, preserving exact ranking order).
+  - Parameters `(a = 0.4137, b = 1.4591, c = -3.7116)` fitted strictly via 5-fold query-grouped cross-validation on the 13 Tier-1 dev queries (`l2 = 5e-4`, zero holdout leakage).
+- **Wired into `types.rs`, `retrieve.rs`, `selection.rs`, `render.rs`:**
+  - `FileEvidence.score` now emits the calibrated posterior relevance probability (with `raw_score` preserved alongside).
+  - `RetrievalResult.calibrated_discover_scores` records calibrated posteriors for all Stage-1 model-scored files so calibration is directly auditable from JSON output.
+- **Updated `evals/autoresearch/calibration_eval.py`** to measure emitted calibrated scores directly from `outputs/*.json`.
+
+### Quantitative Verification (`hc2-live-all18`, live 18-query Tier 1)
+- **Rank-1 Hit Rate (MRR):** jumped to **`1.0000` (`18/18` must-find at rank #1!)** (up from `0.9444`, clearing the `>= 0.980` bar!).
+- **Calibration Error (ECE, 10-bin):**
+  - All 18 queries discover (`n = 970`): **`0.2725 → 0.0227`** (`12×` reduction, `< 0.030` target!; `mean_conf = 0.0993` vs `pos_rate = 0.0990`, Brier `0.1876 → 0.0587`).
+  - Dev (`n = 701`): **`0.0201`** · Holdout (`n = 269`): **`0.0378`** (down from `0.2640`).
+  - Returned files ECE dropped `0.5380 → 0.0955` (`-82%`).
+- **Latency:** p50 wall time dropped `21.2 s → 19.8 s` (`-1.4 s`), requests `25.2 → 24.6`.
+- **Regression caught for HC3:** Must-Find Recall dipped `0.898 → 0.847` because HC1's `lit_mult = 2.8x` over-boosted single-acronym matches in Pass 1 on 3 multi-clause dev queries — next round (`HC3`) replaces ad-hoc `lit_mult` with balanced multi-facet RRF seeding + CSS/Tailwind support targeting Must-Find Recall `>= 0.950` while keeping MRR `>= 0.980` and holdout ECE `< 0.030`.

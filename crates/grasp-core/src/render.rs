@@ -1064,6 +1064,7 @@ mod tests {
                 path: "src/a.rs".into(),
                 content_hash: "abc".into(),
                 score: 0.9,
+                raw_score: None,
                 priority: Some(0.9),
                 roles: vec!["implementation".into()],
                 selected: vec![],
@@ -1086,6 +1087,7 @@ mod tests {
             omitted_candidates: 3,
             lexical_match_files: 10,
             caller_sweeps: vec![],
+            calibrated_discover_scores: vec![],
             repository_context: RepositoryContext {
                 instruction_files: vec![],
                 instruction_lookup_incomplete: false,
