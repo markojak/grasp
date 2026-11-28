@@ -22,6 +22,9 @@ pub struct CallSite {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing: Option<String>,
+    /// Nearby enclosing build/feature guard when detected within 5 lines (e.g. `__LGATE__.SSA >= 2`, `turnstileEnabled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
     pub snippet: String,
 }
 
@@ -243,12 +246,18 @@ pub fn find_callers_in_paths(
                     snippet.truncate(cut);
                     snippet.push_str("...");
                 }
+                let guard = if kind == "call" {
+                    detect_call_guard(&raw_lines, lno)
+                } else {
+                    None
+                };
                 CallSite {
                     path: rel.clone(),
                     package: pkg.clone(),
                     line: lno,
                     kind: kind.to_string(),
                     enclosing,
+                    guard,
                     snippet,
                 }
             };
@@ -999,6 +1008,7 @@ fn find_symbol_impact_with_inventory(
                             line: lno + 1,
                             kind: "string".into(),
                             enclosing: None,
+                            guard: None,
                             snippet: line.trim().to_string(),
                         });
                     }
@@ -1498,18 +1508,23 @@ fn find_symbol_impact_with_inventory(
     }
 
     // Check package barrels (`index.ts`, `mod.rs`) and `package.json` ONLY when the barrel
-    // actually re-exports `sym_trim` (either via `export * from "./<stem>"` or explicit `sym_trim`
-    // name — NEVER falsely listing barrels for private/non-exported symbols!).
+    // actually re-exports `sym_trim` (also handling directory-index modules like `src/feat/index.ts` -> `"./feat"`!).
     let mut reexports: Vec<String> = Vec::new();
     for def in sweep.definitions.iter().take(4) {
-        let stem = Path::new(&def.path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem.is_empty() || stem == "index" {
+        let def_p = Path::new(&def.path);
+        let raw_stem = def_p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let effective_stem = if raw_stem == "index" || raw_stem == "mod" {
+            def_p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+        } else {
+            raw_stem
+        };
+        if effective_stem.is_empty() || effective_stem == "src" {
             continue;
         }
-        // Only check barrels if the symbol is actually exported from its defining file!
         let is_exported = def.snippet.contains("export ")
             || def.snippet.starts_with("pub ")
             || def.path.ends_with(".c")
@@ -1530,9 +1545,10 @@ fn find_symbol_impact_with_inventory(
                 && let Some(txt) = repo.read_scan_text(&cand, 64_000)
             {
                 let reexports_sym = if cand.ends_with("package.json") {
-                    txt.contains(&format!("/{stem}")) || txt.contains(&format!("\"./{stem}\""))
+                    txt.contains(&format!("/{effective_stem}"))
+                        || txt.contains(&format!("\"./{effective_stem}\""))
                 } else {
-                    (txt.contains("export *") && txt.contains(&format!("/{stem}")))
+                    (txt.contains("export *") && txt.contains(&format!("/{effective_stem}")))
                         || contains_whole_word(txt.as_bytes(), sym_trim.as_bytes())
                 };
                 if reexports_sym && !reexports.contains(&cand) {
@@ -1884,16 +1900,72 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         ));
     }
     if !impact.related_hook_impls.is_empty() {
-        let more = if impact.related_hook_impls_omitted > 0 {
-            format!(" (+{} more omitted; use `grasp grep '_{}'` for all)", impact.related_hook_impls_omitted, impact.symbol)
+        let mut contracts: Vec<&str> = Vec::new();
+        let mut lsm_regs: Vec<&str> = Vec::new();
+        let mut lsm_defs: Vec<&str> = Vec::new();
+        let mut btf_refs: Vec<&str> = Vec::new();
+        let mut other: Vec<&str> = Vec::new();
+        for item in &impact.related_hook_impls {
+            if item.contains("LSM_HOOK:") || item.contains("macro-generated") {
+                contracts.push(item.as_str());
+            } else if item.starts_with("kernel/bpf/") || item.starts_with("kernel/trace/") {
+                btf_refs.push(item.as_str());
+            } else if item.starts_with("security/") {
+                // Distinguish hook table registrations vs implementation defs when both exist
+                if item.contains("security/security.c:") {
+                    continue;
+                }
+                if lsm_regs.iter().any(|r| r.split('(').nth(1) == item.split('(').nth(1))
+                    || lsm_defs.iter().any(|d| d.split('(').nth(1) == item.split('(').nth(1))
+                {
+                    lsm_defs.push(item.as_str());
+                } else {
+                    lsm_regs.push(item.as_str());
+                }
+            } else {
+                other.push(item.as_str());
+            }
+        }
+        if !contracts.is_empty() || !lsm_regs.is_empty() || !btf_refs.is_empty() {
+            if !contracts.is_empty() {
+                lines.push(format!("Hook contract & BPF macro: {}", contracts.join(", ")));
+            }
+            if !lsm_regs.is_empty() {
+                lines.push(format!(
+                    "LSM hook registrations ({}): {}",
+                    lsm_regs.len(),
+                    lsm_regs.join(", ")
+                ));
+            }
+            if !lsm_defs.is_empty() {
+                lines.push(format!(
+                    "LSM hook implementations ({}): {}",
+                    lsm_defs.len(),
+                    lsm_defs.join(", ")
+                ));
+            }
+            if !btf_refs.is_empty() {
+                lines.push(format!(
+                    "BTF hook references ({}): {}",
+                    btf_refs.len(),
+                    btf_refs.join(", ")
+                ));
+            }
+            if !other.is_empty() {
+                lines.push(format!("Other suffix matches ({}): {}", other.len(), other.join(", ")));
+            }
         } else {
-            String::new()
-        };
-        lines.push(format!(
-            "Related suffix/hook implementations ({} shown{more}): {}",
-            impact.related_hook_impls.len(),
-            impact.related_hook_impls.join(", ")
-        ));
+            let more = if impact.related_hook_impls_omitted > 0 {
+                format!(" (+{} more omitted; use `grasp grep '_{}'` for all)", impact.related_hook_impls_omitted, impact.symbol)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "Related suffix/hook implementations ({} shown{more}): {}",
+                impact.related_hook_impls.len(),
+                impact.related_hook_impls.join(", ")
+            ));
+        }
     }
     if !impact.docs_mentions.is_empty() {
         lines.push(format!(
@@ -1986,8 +2058,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
                 .as_deref()
                 .map(|e| format!(" [{e}]"))
                 .unwrap_or_default();
+            let guard_tag = s
+                .guard
+                .as_deref()
+                .map(|g| format!(", guarded: {g}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  {}:{}{} ({}): {}",
+                "  {}:{}{} ({}{guard_tag}): {}",
                 s.path, s.line, enc, s.kind, s.snippet
             ));
         }
@@ -2033,8 +2110,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             } else {
                 ""
             };
+            let cond_note = if lvl == 3 && !impact.conditional_wrappers.is_empty() {
+                " — conditional wrapper chain (verify caller options/metadata)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "Transitive depth-{lvl} callers via `{}` ({} sites across {} files{dead_note}):",
+                "Transitive depth-{lvl} callers via `{}` ({} sites across {} files{dead_note}{cond_note}):",
                 tr.symbol, tr.total_sites, tr.files_matched
             ));
             if tr.sites.len() > 25 {
@@ -2273,6 +2355,7 @@ pub fn grep_pattern(
                         line: lno,
                         kind: kind.to_string(),
                         enclosing,
+                        guard: None,
                         snippet,
                     }
                 })
@@ -2840,6 +2923,34 @@ fn should_start_single_quote(bytes: &[u8], i: usize, is_python: bool) -> bool {
     true
 }
 
+fn detect_call_guard(raw_lines: &[&str], line_no: usize) -> Option<String> {
+    let lo = line_no.saturating_sub(6);
+    let hi = line_no.min(raw_lines.len());
+    for l in raw_lines[lo..hi].iter().rev() {
+        let t = l.trim();
+        if t.contains("__LGATE__.")
+            || t.contains("featFlag(")
+            || t.starts_with("if (turnstile")
+            || t.starts_with("if (metadata?.")
+            || t.starts_with("#ifdef CONFIG_")
+            || t.starts_with("#if IS_ENABLED(")
+        {
+            let compact: String = t
+                .trim_start_matches("if (")
+                .trim_end_matches('{')
+                .trim_end_matches(')')
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            if !compact.is_empty() {
+                return Some(compact);
+            }
+        }
+    }
+    None
+}
+
 fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
     let trimmed = line.trim();
     if trimmed.starts_with("import ") || trimmed.starts_with("use ") || trimmed.starts_with("from ") {
@@ -2852,6 +2963,11 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("h") || path.ends_with(".d.ts"));
+    let is_inline_header_def = is_header
+        && path.ends_with(".h")
+        && (trimmed.starts_with("static inline")
+            || trimmed.starts_with("inline ")
+            || (!trimmed.ends_with(';') && trimmed.contains('{')));
 
     let def_prefixes = [
         format!("function {sym}("),
@@ -2911,7 +3027,7 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
             || before.ends_with("->")
             || before.ends_with('.');
         if !before.is_empty() && !before_is_stmt {
-            return if is_header || trimmed.ends_with(';') {
+            return if trimmed.ends_with(';') || (is_header && !is_inline_header_def) {
                 "declaration"
             } else {
                 "definition"

@@ -1391,13 +1391,18 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
     if lower.ends_with("lock.json") || lower.ends_with(".lock") || lower.ends_with(".snap") {
         return 0.10;
     }
-    // Demote auto-generated Cloudflare typegen blobs (`worker-configuration.d.ts`, `cloudflare-env.d.ts`, `*.generated.ts`).
+    // Demote auto-generated Cloudflare typegen blobs (`worker-configuration.d.ts`, `cloudflare-env.d.ts`,
+    // `*.generated.ts`) and instruction files (`AGENTS.md`/`CLAUDE.md`, already auto-attached in the header).
     if lower.ends_with("/worker-configuration.d.ts")
         || lower.ends_with("/cloudflare-env.d.ts")
         || lower.ends_with(".generated.ts")
         || lower.starts_with(".agents/")
+        || lower.ends_with("/agents.md")
+        || lower == "agents.md"
+        || lower.ends_with("/claude.md")
+        || lower == "claude.md"
     {
-        return 0.12;
+        return 0.08;
     }
 
     let ftype = classify_file(path, None);
