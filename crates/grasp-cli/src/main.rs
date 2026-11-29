@@ -11,7 +11,7 @@ use grasp_core::config::{
     cache_dir, config_file_path, load_app_config, resolve_profile, save_app_config, ProfileConfig,
     ProfileOverrides, PromptMode, RetrievalStrategy, ScoringMode,
 };
-use grasp_core::file_types::parse_file_types;
+use grasp_core::file_types::{parse_file_types, FileType};
 use grasp_core::fs::{FilesystemPolicy, RepoFilesystem};
 use grasp_core::render::{
     render_inventory_text, render_result_grep, render_result_json, render_result_paths,
@@ -88,6 +88,26 @@ enum ProgressArg {
     Json,
     /// Disable progress output on stderr
     Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum RerankPromptArg {
+    /// Binary yes/no relevance probability per passage (fastest)
+    Noul,
+    /// Multi-grade ordinal relevance score (0..3) per passage
+    Ordinal,
+    /// Combined binary + ordinal average per passage
+    Hybrid,
+}
+
+impl From<RerankPromptArg> for grasp_core::rerank::RerankPromptStyle {
+    fn from(v: RerankPromptArg) -> Self {
+        match v {
+            RerankPromptArg::Noul => Self::Noul,
+            RerankPromptArg::Ordinal => Self::Ordinal,
+            RerankPromptArg::Hybrid => Self::Hybrid,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -253,6 +273,10 @@ struct Cli {
     #[arg(long)]
     fast: bool,
 
+    /// Run local lexical recall only without calling any decision model (emits score: null)
+    #[arg(long)]
+    local_only: bool,
+
     #[command(flatten)]
     policy: PolicyArgs,
 }
@@ -353,7 +377,7 @@ enum Commands {
         #[command(subcommand)]
         action: CacheAction,
     },
-    /// Find 100% of non-comment code definitions, imports, and call sites for one or more comma-separated symbols (0 model calls)
+    /// Find code definitions, imports, and call sites (recall + decision-model precision, or --local-only for syntactic recall)
     Callers {
         /// Symbol identifier(s) to trace, comma-separated (e.g. `validateToken` or `parseHeader,parseBody`)
         symbol: String,
@@ -365,12 +389,26 @@ enum Commands {
         /// Also include comment-only mentions in output
         #[arg(long)]
         comments: bool,
+        /// Run deterministic local recall only (0 model calls; sites marked `judged: false`)
+        #[arg(long)]
+        local_only: bool,
+        /// Decision-model acceptance threshold when judging sites (default 0.50)
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        trace: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        replay: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Show full definition body, 100% of AST/comment-filtered call sites + string bindings, tests, and AGENTS.md for one or more comma-separated symbols (0 model calls)
+    /// Show full definition body, AST-filtered + model-judged call sites, string bindings, tests, and AGENTS.md (use --local-only for 0 model calls)
     #[command(visible_alias = "def")]
     Impact {
         /// Symbol identifier(s) to inspect, comma-separated (e.g. `validateToken` or `parse_header,parse_body`)
@@ -398,10 +436,58 @@ enum Commands {
         /// Show all comment-only mentions (even when > 5)
         #[arg(long)]
         comments: bool,
+        /// Run deterministic local recall only (0 model calls; sites marked `judged: false`)
+        #[arg(long)]
+        local_only: bool,
+        /// Decision-model acceptance threshold when judging sites (default 0.50)
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        trace: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        replay: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
         #[command(flatten)]
         policy: PolicyArgs,
+    },
+    /// Rerank JSONL candidate passages from stdin or --input using the decision model (or --local-only BM25 ablation)
+    Rerank {
+        /// Query string (optional if every JSONL line includes `"query"`)
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// Optional JSONL file path (reads stdin when omitted)
+        #[arg(short = 'i', long, value_name = "PATH")]
+        input: Option<PathBuf>,
+        /// Cap returned ranked passages (0 = return all)
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        /// Maximum characters kept per passage in each model batch
+        #[arg(long, default_value_t = grasp_core::rerank::DEFAULT_MAX_PASSAGE_CHARS)]
+        max_passage_chars: usize,
+        /// Maximum candidate passages packed into a single model request
+        #[arg(long, default_value_t = grasp_core::rerank::DEFAULT_MAX_BATCH_ITEMS)]
+        batch_items: usize,
+        /// Document reranking prompt strategy
+        #[arg(long, value_enum, default_value_t = RerankPromptArg::Noul)]
+        prompt_style: RerankPromptArg,
+        /// Rank locally via BM25 only without calling any decision model (emits score: null)
+        #[arg(long)]
+        local_only: bool,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        trace: Option<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        replay: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
     /// Instant AST-enriched regex search with enclosing symbols, code/string/comment tags, package counts, and AGENTS.md (0 model calls)
     Grep {
@@ -464,6 +550,59 @@ enum CacheAction {
     Stats,
     /// Print the cache directory path
     Path,
+}
+
+fn build_subcommand_evaluator(
+    profile: Option<String>,
+    env_file: Option<PathBuf>,
+    trace: Option<PathBuf>,
+    replay: Option<PathBuf>,
+    no_cache: bool,
+    policy_version: String,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Arc<Evaluator>> {
+    let overrides = ProfileOverrides {
+        profile,
+        env_file,
+        ..Default::default()
+    };
+    let (profile_name, profile_cfg) = if replay.is_some() {
+        resolve_profile(&overrides).unwrap_or_else(|_| ("replay".to_string(), ProfileConfig::default()))
+    } else {
+        resolve_profile(&overrides).map_err(|e| {
+            anyhow!("{e}\nHint: pass `--local-only` for 0-model-call unjudged syntactic recall.")
+        })?
+    };
+    let cache = if no_cache || replay.is_some() {
+        None
+    } else {
+        Some(Arc::new(EvaluationCache::new(CacheOptions::new(
+            cache_dir(),
+            true,
+        ))))
+    };
+    let backend: Arc<dyn DecisionBackend> = if let Some(replay_dir) = replay {
+        let store = ReplayStore::load(&replay_dir)?;
+        let ns = cache_namespace_for_profile(&profile_cfg, policy_version.clone());
+        Arc::new(ReplayBackend::new(store, ns))
+    } else {
+        build_http_backend(profile_cfg.clone(), 1_000, cancelled)?
+    };
+    let trace_rec = match trace {
+        Some(dir) => Some(Arc::new(TraceRecorder::open(&dir)?)),
+        None => None,
+    };
+    Ok(Arc::new(
+        Evaluator::new(
+            profile_name,
+            profile_cfg,
+            policy_version,
+            backend,
+            cache,
+            trace_rec,
+        )
+        .with_max_requests(1_000),
+    ))
 }
 
 fn write_stdout_clean(text: &str) -> Result<()> {
@@ -622,11 +761,18 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 root,
                 max_sites,
                 comments,
+                local_only,
+                threshold,
+                profile,
+                env_file,
+                trace,
+                replay,
                 format,
                 policy,
             } => {
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
                 let fs_policy = policy.into_policy()?;
+                let policy_version = fs_policy.fingerprint();
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
                 let syms: Vec<&str> = symbol
@@ -648,6 +794,35 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     &syms,
                     max_sites,
                 );
+                if !local_only {
+                    let evaluator = build_subcommand_evaluator(
+                        profile,
+                        env_file,
+                        trace,
+                        replay,
+                        cli.no_cache,
+                        policy_version,
+                        cancelled.clone(),
+                    )?;
+                    for sw in &mut sweeps {
+                        let def_prev: String = sw
+                            .definitions
+                            .iter()
+                            .take(2)
+                            .map(|d| format!("{}:{}: {}", d.path, d.line, d.snippet))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = grasp_core::judge::judge_caller_sweep(
+                            &repo,
+                            sw,
+                            &def_prev,
+                            evaluator.clone(),
+                            threshold,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    }
+                }
                 let all_empty = sweeps
                     .iter()
                     .all(|sw| sw.total_sites == 0 && sw.string_sites.is_empty());
@@ -744,11 +919,18 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 docs,
                 max_matches,
                 comments,
+                local_only,
+                threshold,
+                profile,
+                env_file,
+                trace,
+                replay,
                 format,
                 policy,
             } => {
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
                 let fs_policy = policy.into_policy()?;
+                let policy_version = fs_policy.fingerprint();
                 let repo = RepoFilesystem::new(&root, fs_policy, cancelled.clone())
                     .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
                 let syms: Vec<&str> = symbol
@@ -756,13 +938,34 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .collect();
-                let impacts = grasp_core::callers::find_multi_symbol_impact(
+                let mut impacts = grasp_core::callers::find_multi_symbol_impact(
                     &repo,
                     &syms,
                     max_sites,
                     depth,
                     max_def_lines,
                 );
+                if !local_only {
+                    let evaluator = build_subcommand_evaluator(
+                        profile,
+                        env_file,
+                        trace,
+                        replay,
+                        cli.no_cache,
+                        policy_version,
+                        cancelled.clone(),
+                    )?;
+                    for imp in &mut impacts {
+                        let _ = grasp_core::judge::judge_symbol_impact(
+                            &repo,
+                            imp,
+                            evaluator.clone(),
+                            threshold,
+                        )
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    }
+                }
                 let extra_grep = match grep_pat {
                     Some(pat) => Some(
                         grasp_core::callers::grep_pattern(&repo, &pat, false, docs, max_matches)
@@ -844,6 +1047,66 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     ExitCode::SUCCESS
                 })
             }
+            Commands::Rerank {
+                query,
+                input,
+                top_k,
+                max_passage_chars,
+                batch_items,
+                prompt_style,
+                local_only,
+                profile,
+                env_file,
+                trace,
+                replay,
+                format,
+            } => {
+                let raw_jsonl = match input {
+                    Some(path) => std::fs::read_to_string(&path)
+                        .map_err(|e| anyhow!("cannot read `{}`: {e}", path.display()))?,
+                    None => {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                        buf
+                    }
+                };
+                let (q, candidates) =
+                    grasp_core::rerank::parse_rerank_jsonl(&raw_jsonl, query.as_deref())
+                        .map_err(|e| anyhow!("{e}"))?;
+                let evaluator = if local_only {
+                    None
+                } else {
+                    Some(build_subcommand_evaluator(
+                        profile,
+                        env_file,
+                        trace,
+                        replay,
+                        cli.no_cache,
+                        "rerank-v1".to_string(),
+                        cancelled.clone(),
+                    )?)
+                };
+                let opts = grasp_core::rerank::RerankOptions {
+                    domain: grasp_core::calibrate::CalibrationDomain::Docs,
+                    top_k,
+                    max_passage_chars,
+                    max_batch_items: batch_items,
+                    prompt_style: prompt_style.into(),
+                    local_only,
+                };
+                let res =
+                    grasp_core::rerank::rerank_passages(&q, &candidates, evaluator, &opts)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                let out = match format {
+                    OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&res)?),
+                    OutputFormat::Text | OutputFormat::Grep => {
+                        grasp_core::rerank::render_rerank_text(&res)
+                    }
+                };
+                write_stdout_clean(&out)?;
+                Ok(ExitCode::SUCCESS)
+            }
             Commands::Grep {
                 pattern,
                 root,
@@ -899,6 +1162,34 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
     let root = cli.root.unwrap_or_else(|| PathBuf::from("."));
     let policy = cli.policy.into_policy()?;
     let policy_version = policy.fingerprint();
+
+    // Pure `--only docs --local-only`: run local heading-chunked BM25 recall without credentials!
+    if cli.local_only && policy.only.len() == 1 && policy.only[0] == FileType::Docs {
+        let repo = RepoFilesystem::new(&root, policy, cancelled.clone())
+            .map_err(|e| anyhow!("cannot open root `{}`: {e}", root.display()))?;
+        let res = grasp_core::docs::retrieve_documents(
+            &repo,
+            &query,
+            None,
+            cli.fast,
+            true,
+            cli.max_files.unwrap_or(0),
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+        let out = match cli.format {
+            OutputFormat::Json => format!("{}\n", render_result_json(&res)?),
+            OutputFormat::Grep => render_result_grep(&res),
+            OutputFormat::Text => render_result_text(
+                &res,
+                cli.max_source_bytes,
+                cli.max_output_bytes,
+                !cli.no_locations,
+            ),
+        };
+        write_stdout_clean(&out)?;
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let overrides = ProfileOverrides {
         profile: cli.profile,

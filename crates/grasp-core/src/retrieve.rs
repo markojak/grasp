@@ -99,6 +99,25 @@ where
         )?,
     );
 
+    // Pure document exploration (`--only docs`): route to heading-aware document chunker +
+    // document-specific decision prompts (never the code rubric!).
+    if options.policy.only.len() == 1 && options.policy.only[0] == FileType::Docs {
+        return crate::docs::retrieve_documents(
+            &repo,
+            &options.query,
+            Some(evaluator),
+            options.fast,
+            false,
+            options.max_files.unwrap_or(0),
+        )
+        .await
+        .map_err(|message| EvalError::Provider {
+            status: None,
+            message,
+            split_eligible: false,
+        });
+    }
+
     let profile = evaluator.profile().clone();
     let thresholds = profile.thresholds;
     let max_state_tokens = profile.max_state_tokens;

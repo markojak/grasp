@@ -641,6 +641,7 @@ dependencies = [
  "grasp-core",
  "indexmap",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

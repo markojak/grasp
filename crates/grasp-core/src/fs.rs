@@ -485,7 +485,12 @@ impl RepoFilesystem {
                 None
             };
             let cat = classify_file(rel, shebang.as_deref());
-            if (!self.policy.only.is_empty() && !self.policy.only.contains(&cat))
+            let html_allowed_in_docs_mode = self.policy.only.len() == 1
+                && self.policy.only[0] == FileType::Docs
+                && crate::docs::is_explorable_doc_path(rel);
+            if (!html_allowed_in_docs_mode
+                && !self.policy.only.is_empty()
+                && !self.policy.only.contains(&cat))
                 || self.policy.exclude_types.contains(&cat)
             {
                 return Err(match cat {

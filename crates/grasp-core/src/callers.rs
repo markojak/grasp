@@ -24,6 +24,14 @@ pub struct CallSite {
     /// Nearby enclosing build/feature guard when detected (e.g. `__FEATURE__.FLAG >= 2`, `isEnabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
+    /// True when this site was evaluated by the decision model; false under `--local-only`.
+    #[serde(default)]
+    pub judged: bool,
+    /// Calibrated decision-model relevance probability, or `None` when not judged by the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_model_score: Option<f64>,
     pub snippet: String,
 }
 
@@ -36,10 +44,11 @@ pub struct CallerSweep {
     pub non_code_files_skipped: usize,
     pub files_matched: usize,
     pub total_sites: usize,
+    #[serde(default)]
+    pub judged_by_model: bool,
     pub definitions: Vec<CallSite>,
     pub sites: Vec<CallSite>,
-    /// Whole-word matches inside string/template literals (e.g. `SEC("lsm/file_mprotect")`,
-    /// `name === "EnvValidationError"`), surfaced separately so dynamic bindings are never hidden.
+    /// Whole-word matches inside string/template literals, surfaced separately so dynamic bindings are never hidden.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub string_sites: Vec<CallSite>,
     /// Exact count of comment-only mentions filtered out.
@@ -129,6 +138,7 @@ pub fn find_callers_in_paths(
             non_code_files_skipped: 0,
             files_matched: 0,
             total_sites: 0,
+            judged_by_model: false,
             definitions: Vec::new(),
             sites: Vec::new(),
             string_sites: Vec::new(),
@@ -264,6 +274,9 @@ pub fn find_callers_in_paths(
                     kind: kind.to_string(),
                     enclosing,
                     guard,
+                    judged: false,
+                    model_score: None,
+                    raw_model_score: None,
                     snippet,
                 }
             };
@@ -376,6 +389,7 @@ pub fn find_callers_in_paths(
         non_code_files_skipped: 0,
         files_matched: matched_files.len(),
         total_sites,
+        judged_by_model: false,
         definitions,
         sites: all_sites,
         string_sites,
@@ -560,6 +574,10 @@ pub struct SymbolImpact {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indirect_route_tests: Vec<String>,
     pub instruction_files: Vec<String>,
+    #[serde(default)]
+    pub judged_by_model: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_summary: Option<crate::judge::JudgedImpactSummary>,
 }
 
 /// Check if a wrapper `name` declared in `origin_path` is file-private (`static` in C,
@@ -1868,6 +1886,8 @@ fn find_symbol_impact_with_inventory(
         colocated_tests,
         indirect_route_tests,
         instruction_files,
+        judged_by_model: false,
+        judgment_summary: None,
     }
 }
 
@@ -1898,8 +1918,13 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
     } else {
         format!("{} definition(s)", impact.definitions.len())
     };
+    let mode_tag = if impact.judged_by_model {
+        "model-judged"
+    } else {
+        "unjudged syntactic recall (--local-only)"
+    };
     lines.push(format!(
-        "grasp impact `{}`: {def_summary}, {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}).",
+        "grasp impact `{}` [{mode_tag}]: {def_summary}, {} code site(s) across {} file(s), {} string-literal site(s), {} comment mention(s) filtered (scanned {} code files{skip_note}).",
         impact.symbol,
         impact.sweep.total_sites,
         impact.sweep.files_matched,
@@ -1907,6 +1932,18 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         impact.sweep.comment_mentions_filtered,
         impact.sweep.files_scanned,
     ));
+    if let Some(js) = &impact.judgment_summary {
+        lines.push(format!(
+            "Decision-model judgment ({}): kept {}/{} code site(s), {}/{} live string binding(s), verified {} / rejected {} guard(s).",
+            js.model.as_deref().unwrap_or("model"),
+            js.relevant_code_sites,
+            js.total_code_candidates,
+            js.live_string_bindings,
+            js.total_string_candidates,
+            js.guards_verified,
+            js.guards_rejected,
+        ));
+    }
     if !impact.instruction_files.is_empty() {
         let quoted: Vec<String> = impact
             .instruction_files
@@ -2480,6 +2517,9 @@ pub fn grep_pattern(
                         kind: kind.to_string(),
                         enclosing,
                         guard: None,
+                        judged: false,
+                        model_score: None,
+                        raw_model_score: None,
                         snippet,
                     }
                 })
@@ -3207,6 +3247,9 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
     let def_prefixes = [
         format!("function {sym}("),
         format!("function {sym}<"),
+        format!("func {sym}("),
+        format!("func {sym}["),
+        format!(") {sym}("),
         format!("fn {sym}("),
         format!("fn {sym}<"),
         format!("def {sym}("),
@@ -3352,5 +3395,339 @@ mod tests {
         assert!(ids.contains(&"MAX_RETRY_BUDGET".to_string()));
         assert!(query_asks_exhaustive_callers("Find all callers of parse_header"));
         assert!(!query_asks_exhaustive_callers("How does authentication work?"));
+    }
+
+    fn make_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, RepoFilesystem) {
+        let dir = tempdir().unwrap();
+        for (rel, content) in files {
+            let full = dir.path().join(rel);
+            if let Some(p) = full.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            fs::write(full, content).unwrap();
+        }
+        let repo = RepoFilesystem::new(
+            dir.path(),
+            FilesystemPolicy::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn separates_js_property_keys_from_function_calls() {
+        let (_d, repo) = make_repo(&[
+            ("src/domain.ts", "export function sameOrigin(a: string, b: string) { return a === b; }\n"),
+            ("src/use.ts", "import { sameOrigin } from './domain';\nexport function run(x: string) { return sameOrigin(x, x); }\n"),
+            ("src/cookie.ts", "export const opts = {\n  sameOrigin: 'lax',\n};\ninterface Cfg { sameOrigin?: boolean; }\n"),
+        ]);
+        let sweep = find_callers(&repo, "sameOrigin", 0);
+        let prop_sites: Vec<_> = sweep.sites.iter().filter(|s| s.kind == "property").collect();
+        assert_eq!(prop_sites.len(), 2);
+        assert!(sweep.sites.iter().any(|s| s.path == "src/use.ts" && s.kind == "call"));
+    }
+
+    #[test]
+    fn filters_console_logs_and_test_titles_from_string_sites_while_keeping_real_bindings() {
+        let (_d, repo) = make_repo(&[
+            ("src/err.ts", "export class ParseFailure extends Error {}\n"),
+            ("src/use.ts", "const k = 'ParseFailure';\nconsole.warn('ParseFailure occurred');\n"),
+            ("src/err.test.ts", "describe('ParseFailure', () => {\n  test('ParseFailure works', () => {});\n});\n"),
+        ]);
+        let sweep = find_callers(&repo, "ParseFailure", 0);
+        assert_eq!(sweep.string_sites.len(), 1);
+        assert_eq!(sweep.string_sites[0].path, "src/use.ts");
+        assert_eq!(sweep.string_sites[0].line, 1);
+    }
+
+    #[test]
+    fn detects_enclosing_guard_and_negated_early_return_guard() {
+        let (_d, repo) = make_repo(&[
+            ("src/svc.ts", "export function syncState() { return true; }\n"),
+            (
+                "src/handler.ts",
+                "import { syncState } from './svc';\nexport function a() {\n  if (__BUILD__.SYNC >= 2 || __BUILD__.ADMIN >= 2) {\n    return syncState();\n  }\n}\nexport function b() {\n  if (__BUILD__.SYNC < 2) return null;\n  return syncState();\n}\n",
+            ),
+        ]);
+        let sweep = find_callers(&repo, "syncState", 0);
+        let call_a = sweep.sites.iter().find(|s| s.line == 4).unwrap();
+        assert_eq!(call_a.guard.as_deref(), Some("__BUILD__.SYNC >= 2 || __BUILD__.ADMIN >= 2"));
+        let call_b = sweep.sites.iter().find(|s| s.line == 9).unwrap();
+        assert_eq!(call_b.guard.as_deref(), Some("!(__BUILD__.SYNC < 2)"));
+    }
+
+    #[test]
+    fn skips_nested_template_literal_text_but_preserves_interpolations() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function fmtName(x: string) { return x; }\n"),
+            ("src/b.ts", "import { fmtName } from './a';\nconst s = `prefix ${fmtName('hi')} literal fmtName`;\n"),
+        ]);
+        let sweep = find_callers(&repo, "fmtName", 0);
+        assert!(sweep.sites.iter().any(|s| s.path == "src/b.ts" && s.line == 2));
+    }
+
+    #[test]
+    fn handles_python_hash_comments_and_docstrings() {
+        let (_d, repo) = make_repo(&[
+            ("pkg/calc.py", "def compute_tax(amount):\n    return amount * 0.1\n"),
+            ("pkg/app.py", "# compute_tax comment\nfrom pkg.calc import compute_tax\ndef run(v):\n    return compute_tax(v)\n"),
+        ]);
+        let sweep = find_callers(&repo, "compute_tax", 0);
+        assert_eq!(sweep.comment_mentions_filtered, 1);
+        assert!(sweep.sites.iter().any(|s| s.path == "pkg/app.py" && s.kind == "call" && s.line == 4));
+    }
+
+    #[test]
+    fn handles_rust_and_go_and_c_definitions_and_declarations() {
+        let (_d, repo) = make_repo(&[
+            ("src/lib.rs", "pub fn hash_key(x: &str) -> usize { x.len() }\npub fn caller() { let _ = hash_key(\"a\"); }\n"),
+            ("pkg/util.go", "package pkg\nfunc ParseFrame(b []byte) int { return len(b) }\nfunc Run(b []byte) int { return ParseFrame(b) }\n"),
+            ("inc/net.h", "int decode_pkt(int fd);\nstatic inline int decode_pkt_fast(int fd)\n{\n    return fd;\n}\n"),
+            ("src/net.c", "int decode_pkt(int fd)\n{\n    return fd + 1;\n}\nint main_loop(int fd) { return decode_pkt(fd); }\n"),
+        ]);
+        let rs = find_callers(&repo, "hash_key", 0);
+        assert_eq!(rs.definitions.len(), 1);
+        assert_eq!(rs.total_sites, 2);
+
+        let go = find_callers(&repo, "ParseFrame", 0);
+        assert_eq!(go.definitions.len(), 1);
+        assert_eq!(go.total_sites, 2);
+
+        let c_sw = find_callers(&repo, "decode_pkt", 0);
+        assert!(c_sw.definitions.iter().any(|d| d.path == "inc/net.h" && d.kind == "declaration"));
+        assert!(c_sw.definitions.iter().any(|d| d.path == "src/net.c" && d.kind == "definition"));
+        assert!(c_sw.sites.iter().any(|s| s.path == "src/net.c" && s.kind == "call"));
+
+        let c_inline = find_callers(&repo, "decode_pkt_fast", 0);
+        assert!(c_inline.definitions.iter().any(|d| d.path == "inc/net.h" && d.kind == "definition"));
+    }
+
+    #[test]
+    fn single_pass_multi_symbol_callers_matches_individual_sweeps() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function alphaOp() { return 1; }\nexport function betaOp() { return 2; }\n"),
+            ("src/b.ts", "import { alphaOp, betaOp } from './a';\nexport const v = alphaOp() + betaOp();\n"),
+        ]);
+        let inv = repo.inventory(true, |_| {});
+        let paths: Vec<String> = inv.paths.unwrap().into_iter().filter(|p| is_code_scannable(p)).collect();
+        let multi = find_multi_callers_in_paths(&repo, &paths, paths.len(), &["alphaOp", "betaOp"], 0);
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].total_sites, 3);
+        assert_eq!(multi[1].total_sites, 3);
+    }
+
+    #[cfg(feature = "lang-ts")]
+    #[test]
+    fn impact_expands_depth2_and_depth3_and_excludes_cross_package_shadows() {
+        let (_d, repo) = make_repo(&[
+            ("packages/core/src/core.ts", "export function lowOp(x: number) { return x + 1; }\nexport function midWrap(x: number) { return lowOp(x); }\n"),
+            ("apps/a/src/route.ts", "import { midWrap } from '@org/core';\nexport function outerA() { return midWrap(1); }\n"),
+            ("apps/b/src/local.ts", "export function midWrap(x: number) { return x * 2; }\nexport function outerB() { return midWrap(2); }\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "lowOp", 0, 3, 200);
+        assert_eq!(imp.definitions.len(), 1);
+        assert!(!imp.judged_by_model);
+        let d2 = imp.transitive_callers.iter().find(|t| t.symbol == "midWrap").unwrap();
+        assert!(d2.sites.iter().any(|s| s.path == "apps/a/src/route.ts"));
+        assert!(d2.sites.iter().all(|s| s.path != "apps/b/src/local.ts"));
+    }
+
+    #[test]
+    fn impact_discovers_barrel_reexports_package_json_and_tests_and_agents_md() {
+        let (_d, repo) = make_repo(&[
+            ("AGENTS.md", "# Root rules\n"),
+            ("packages/auth/package.json", "{\"name\":\"@org/auth\",\"exports\":{\".\":\"./src/index.ts\",\"./token\":\"./src/token.ts\"}}\n"),
+            ("packages/auth/src/token.ts", "export function signClaim(s: string) { return s; }\n"),
+            ("packages/auth/src/index.ts", "export { signClaim } from './token';\n"),
+            ("packages/auth/src/token.test.ts", "import { signClaim } from './token';\ntest('x', () => signClaim('a'));\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "signClaim", 0, 2, 200);
+        assert!(imp.instruction_files.contains(&"AGENTS.md".to_string()));
+        assert!(imp.direct_tests.contains(&"packages/auth/src/token.test.ts".to_string()));
+        assert!(imp.reexports.iter().any(|r| r.contains("package.json")));
+        assert!(imp.reexports.iter().any(|r| r.contains("index.ts")));
+    }
+
+    #[test]
+    fn typo_suggestion_finds_close_symbol_name() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function validateSignature(x: string) { return x.length > 0; }\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "validateSignatur", 0, 1, 200);
+        assert_eq!(imp.sweep.total_sites, 0);
+        assert!(imp.did_you_mean.contains(&"validateSignature".to_string()));
+    }
+
+    #[test]
+    fn grep_pattern_classifies_code_template_string_comment_and_docs() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "// TOKEN_PREFIX comment\nconst a = 'TOKEN_PREFIX';\nconst b = `TOKEN_PREFIX_${1}`;\nexport const TOKEN_PREFIX = 1;\n"),
+            ("docs/guide.md", "# Guide\nMentions TOKEN_PREFIX here.\n"),
+        ]);
+        let all = grep_pattern(&repo, "TOKEN_PREFIX", false, true, 0).unwrap();
+        assert_eq!(all.total_matches, 5);
+        assert!(all.matches.iter().any(|m| m.kind == "comment"));
+        assert!(all.matches.iter().any(|m| m.kind == "string"));
+        assert!(all.matches.iter().any(|m| m.kind == "template"));
+        assert!(all.matches.iter().any(|m| m.kind == "code"));
+        assert!(all.matches.iter().any(|m| m.kind == "text"));
+
+        let code_only = grep_pattern(&repo, "TOKEN_PREFIX", true, false, 0).unwrap();
+        assert_eq!(code_only.total_matches, 2); // code + interpolated template!
+    }
+
+    #[test]
+    fn multi_symbol_impact_deduplicates_top_level_symbol_in_depth2() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function innerFn() { return 1; }\nexport function outerFn() { return innerFn(); }\n"),
+            ("src/b.ts", "import { outerFn } from './a';\nexport function run() { return outerFn(); }\n"),
+        ]);
+        let impacts = find_multi_symbol_impact(&repo, &["innerFn", "outerFn"], 0, 2, 200);
+        let text = render_multi_symbol_impact_text(&impacts);
+        assert!(text.contains("grasp impact `innerFn` [unjudged syntactic recall (--local-only)]"));
+        assert!(text.contains("grasp impact `outerFn` [unjudged syntactic recall (--local-only)]"));
+        assert!(!text.contains("Transitive depth-2 callers via `outerFn`"));
+    }
+
+    #[test]
+    fn impact_respects_max_def_lines_and_max_sites_caps() {
+        let body = (0..50).map(|i| format!("  const v{i} = {i};")).collect::<Vec<_>>().join("\n");
+        let src = format!("export function bigFunc() {{\n{body}\n  return 0;\n}}\n");
+        let calls = (0..10).map(|i| format!("export const r{i} = bigFunc();")).collect::<Vec<_>>().join("\n");
+        let (_d, repo) = make_repo(&[
+            ("src/big.ts", &src),
+            ("src/callers.ts", &format!("import {{ bigFunc }} from './big';\n{calls}\n")),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "bigFunc", 3, 1, 10);
+        assert!(imp.definitions[0].truncated);
+        assert!(imp.sweep.truncated);
+        assert_eq!(imp.sweep.sites.len(), 3);
+    }
+
+    #[test]
+    fn impact_discovers_indirect_route_test_only_for_exact_route_segment() {
+        let (_d, repo) = make_repo(&[
+            ("packages/core/src/check.ts", "export function guardReq() { return true; }\n"),
+            ("apps/web/app/api/orders/route.ts", "import { guardReq } from '@org/core';\nexport function POST() { return guardReq(); }\n"),
+            ("apps/web/test/orders.test.ts", "import { POST } from '@/app/api/orders/route';\ntest('orders', () => POST());\n"),
+            ("apps/web/test/health.test.ts", "import { GET } from '@/app/api/health/route';\ntest('health', () => GET());\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "guardReq", 0, 2, 200);
+        assert_eq!(imp.indirect_route_tests, vec!["apps/web/test/orders.test.ts".to_string()]);
+    }
+
+    #[test]
+    fn strip_comments_handles_block_line_and_escaped_quotes() {
+        let code = "const a = \"hello \\\"world\\\" sym\"; // sym\n/* sym\n sym */\nconst b = sym();\n";
+        let both = strip_comments_and_strings(code, false);
+        assert_eq!(both.lines().count(), 4);
+        assert!(!both.lines().next().unwrap().contains("sym"));
+        assert!(!both.lines().nth(1).unwrap().contains("sym"));
+        assert!(both.lines().nth(3).unwrap().contains("sym"));
+    }
+
+    #[test]
+    fn callers_respects_glob_filters_from_policy() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("other")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "export function ping() {}\n").unwrap();
+        fs::write(dir.path().join("other/b.ts"), "export function c() { ping(); }\n").unwrap();
+        let repo = RepoFilesystem::new(
+            dir.path(),
+            FilesystemPolicy {
+                globs: vec!["src/**".into()],
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let sw = find_callers(&repo, "ping", 0);
+        assert_eq!(sw.files_matched, 1);
+        assert_eq!(sw.sites[0].path, "src/a.ts");
+    }
+
+    #[test]
+    fn callers_ignores_substring_matches_inside_longer_identifiers() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function parse(s: string) { return s; }\n"),
+            ("src/b.ts", "const x = parseJson(s);\nconst y = reparse(s);\nconst z = parse(s);\n"),
+        ]);
+        let sw = find_callers(&repo, "parse", 0);
+        assert_eq!(sw.total_sites, 2); // def + exact call at line 3
+        assert!(sw.sites.iter().any(|s| s.path == "src/b.ts" && s.line == 3));
+    }
+
+    #[test]
+    fn callers_detects_member_field_access_vs_method_call() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.ts", "export function status() { return 200; }\n"),
+            ("src/b.ts", "const s = res.status;\nconst c = obj.status();\n"),
+        ]);
+        let sw = find_callers(&repo, "status", 0);
+        assert!(sw.sites.iter().any(|s| s.path == "src/b.ts" && s.line == 1 && s.kind == "field"));
+        assert!(sw.sites.iter().any(|s| s.path == "src/b.ts" && s.line == 2 && s.kind == "call"));
+    }
+
+    #[test]
+    fn impact_attaches_colocated_tests_separately_from_direct_tests() {
+        let (_d, repo) = make_repo(&[
+            ("src/math.ts", "export function sumAll(xs: number[]) { return xs.length; }\n"),
+            ("src/math.test.ts", "import * as m from './math';\ntest('len', () => expect(m).toBeDefined());\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "sumAll", 0, 1, 200);
+        assert!(imp.direct_tests.is_empty());
+        assert_eq!(imp.colocated_tests, vec!["src/math.test.ts".to_string()]);
+    }
+
+    #[test]
+    fn callers_render_grep_and_text_formats_include_snippets_and_mode() {
+        let (_d, repo) = make_repo(&[
+            ("src/a.rs", "pub fn do_work() {}\nfn main() { do_work(); }\n"),
+        ]);
+        let sw = find_callers(&repo, "do_work", 0);
+        let text = render_caller_sweep_text(&sw);
+        let grep = render_caller_sweep_grep(&sw);
+        assert!(text.contains("do_work"));
+        assert!(grep.contains("src/a.rs:2:"));
+    }
+
+    #[test]
+    fn grep_pattern_handles_hbs_templates_under_code_only() {
+        let (_d, repo) = make_repo(&[
+            ("tpl/route.ts.hbs", "// helperCall in comment\nconst x = helperCall(true);\n"),
+        ]);
+        let g = grep_pattern(&repo, "helperCall", true, false, 0).unwrap();
+        assert_eq!(g.total_matches, 1);
+        assert_eq!(g.matches[0].line, 2);
+        assert_eq!(g.matches[0].kind, "code");
+    }
+
+    #[test]
+    fn suffix_matching_surfaces_prefixed_snake_case_implementations() {
+        let (_d, repo) = make_repo(&[
+            ("src/base.c", "int check_policy(int x) { return x; }\n"),
+            ("src/ext.c", "int custom_check_policy(int x) { return x + 1; }\n"),
+        ]);
+        let imp = find_symbol_impact_opts(&repo, "check_policy", 0, 1, 200);
+        assert!(imp
+            .related_hook_impls
+            .iter()
+            .any(|h| h.contains("custom_check_policy")));
+    }
+
+    #[test]
+    fn empty_symbol_returns_empty_sweep_cleanly() {
+        let (_d, repo) = make_repo(&[("src/a.rs", "fn a() {}\n")]);
+        let sw = find_callers(&repo, "   ", 0);
+        assert_eq!(sw.total_sites, 0);
+        assert_eq!(sw.files_matched, 0);
+    }
+
+    #[test]
+    fn grep_pattern_rejects_invalid_regex_with_error() {
+        let (_d, repo) = make_repo(&[("src/a.rs", "fn a() {}\n")]);
+        assert!(grep_pattern(&repo, "[unclosed", false, false, 0).is_err());
     }
 }
