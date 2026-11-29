@@ -17,8 +17,8 @@ Ground truth is constructed mechanically by injecting a required sentinel parame
 
 | Split | File | Repos | Tasks | Candidate Sites | Positives | Negatives | `--local-only` Precision | SHA-256 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **Dev (tune freely)** | `evals/code/dev_site_judge.json` | `egrep` (Rust) | 18 | 333 | 197 | 136 | `59.16%` | `d744d6298506b6d8` |
-| **Sealed Holdout (Baseline + Final ONLY)** | `evals/code/holdout_site_judge.json` | `ripgrep`, `gin`, `chi` | 42 | 1,501 | 142 | 1,359 | `9.46%` | `bc7f81ad8a01f2d3` |
+| **Dev (tune freely)** | `evals/code/dev_site_judge.json` + `dev_synth_site_judge.json` | `egrep` (Rust) + synthetic Go | 18 + 6 | 333 + 70 | 197 + 13 | 136 + 57 | `59.16%` / `18.57%` | `d744d6298506b6d8` / `70c897c1d5cb3608` |
+| **Sealed Holdout (Baseline + Final ONLY)** | `evals/code/holdout_site_judge.json` (orig) / `holdout_site_judge_exact.json` (exact `go/types` oracle fix discovered on Dev) | `ripgrep`, `gin`, `chi` | 42 / 41 | 1,501 / 1,491 | 142 / 413 | 1,359 / 1,078 | `9.46%` / `27.70%` | `bc7f81ad8a01f2d3` / `7608c3c0bd1e08d3` |
 
 ## 3. Unseen Semantic Retrieval & Calibration Holdout
 

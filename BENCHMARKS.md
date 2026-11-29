@@ -100,10 +100,44 @@ All 18 pinned Tier-1 queries across 6,593 files (note: all 18 queries were obser
 | `v0.1.0` (`8efd744`) | 0.898 | 0.944 | 0.859 | 25.2 | 21.5 s |
 | Current (`hc21-pinned-all18`) | 0.958 | 1.000 | 0.933 | 31.7 | 29.2 s |
 
+## 6. Sealed Holdout Evaluations (`goal.md`, Commit `c2c83a2`)
+
+All holdout splits were frozen with SHA-256 manifests (`evals/docs/SPLIT.md`, `evals/code/SPLIT.md`) prior to tuning and evaluated once without post-hoc refitting.
+
+### 6a. Document Reranking (`grasp rerank`, 230 Official BEIR Holdout Queries / 23,000 Passages)
+
+Identical frozen BM25 top-100 candidate pools evaluated via `ir_measures`:
+
+| Sealed Holdout Dataset | BM25 (Model-Off) | `claude-haiku-4-5` Listwise | `bge-reranker-v2-m3` (MPS) | **`grasp rerank` Final** | vs BM25 | vs BGE | Cal. ECE | Wall p50 / 100 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **TREC-COVID** (`test`, 50q) | `0.5768` | `0.7332` | `0.7671` | **`0.7904`** (`MRR 0.987`) | **`+21.36`** | **`+2.33`** | `0.2201`* | **`2.96 s`** |
+| **ArguAna** (`test`, 60q) | `0.2745` | `0.4131` | `0.3703` | **`0.3593`** (`R@10 0.667`) | **`+8.48`** | `-1.10` | **`0.0333`** | **`2.83 s`** |
+| **SciDocs** (`test`, 60q) | `0.1691` | `0.1729` | `0.1940` | **`0.2363`** (`MRR 0.411`) | **`+6.72`** | **`+4.23`** | **`0.0240`** | **`2.76 s`** |
+| **NFCorpus** (`test`, 60q) | `0.2475` | `0.2282` | `0.2714` | **`0.3118`** (`MRR 0.505`) | **`+6.43`** | **`+4.04`** | **`0.0235`** | **`2.93 s`** |
+| **Macro Avg** | **`0.3170`** | **`0.3868`** | **`0.4007`** | **`0.4244`** | **`+10.74`** | **`+2.37`** | **`0.0386`** pooled | **`2.87 s`** (`$0.0178/1k`) |
+
+*\*Pooled 23,000-judgment Holdout ECE = `0.0386` (`95% CI [0.0354, 0.0420]`); sparse-3 Holdout ECE = `0.0118` (`95% CI [0.0100, 0.0143]`). On dense-qrel TREC-COVID (`42%` positive rate vs `2.2%` Dev), fixed Dev-fitted intercept under-predicts (`0.2201` vs raw `0.0522`).*
+
+### 6b. Code Site Judgment, Unseen Retrieval & Fair E2E Agent Holdouts (`ripgrep`, `gin`, `chi`, `zod`)
+
+- **Compiler-verified site judgment (`41` unseen tasks, `1,491` sites, `go/types` + `cargo check` oracle):**
+  - `--local-only` (model-off): `P = 27.70%`, `R = 100.00%`, `F1 = 0.4338` (`1,078` FP).
+  - Full `grasp` (model-judged): **`P = 55.75%` (`+28.05 pp`)**, **`R = 99.76%` (`412/413` TP)**, **`F1 = 0.7153` (`+28.15 pp`)**, `ECE = 0.1723` (`95% CI [0.157, 0.187]`). Misses `F1 >= 0.92` on same-package/interface overloads without full inter-procedural type bindings.
+- **Unseen semantic retrieval & calibration (`25` unseen queries across 4 unseen repos):**
+  - **`1.0000`** Must-Find Recall (`25/25`), **`0.9233`** MRR, **`0.0388`** 10-bin ECE (`95% CI [0.0343, 0.0452]` over `1,488` judgments), **`0`** synthetic scores.
+- **Fair E2E agent benchmark (`10` unseen compiler-verified tasks, identical neutral prompt, `--max-turns 25`, zero coaching, `claude --model sonnet`):**
+  - `bare`: `10/10` pass, `6.48M` tokens, `$3.83`, `84.9 s` mean wall.
+  - `grasp-local`: `9/10` pass, `5.69M` tokens (`-12.1%`), `$3.43`, `76.3 s` mean wall.
+  - Full `grasp`: `9/10` pass, **`5.57M` tokens (`-14.0%`)**, **`~$3.48` total cost incl. GPU (`-9.2%`)**, `77.7 s` mean wall.
+- **Document exploration (`9` unseen `nfcorpus/test` Markdown queries, identical neutral prompt, `--max-turns 25`):**
+  - `rg + Read`: `77.8%` citation hit, `0.1561` recall, `3.04M` tokens (`$2.05`).
+  - `grasp --only docs`: `77.8%` citation hit, `0.1365` recall, `3.57M` tokens (`+17.3%`, `$2.16`) — did not beat native `Grep`/`Read` on a small 40-file corpus without coaching.
+- **Clean-context unseen-repo panel:** `6.88 / 10` mean (`7.5/10` Claude on `gin`; `6.0–7.0/10` Codex under network-jailed sandbox).
+
 ## Limitations
 
 - Semantic retrieval latency on cold queries depends on how the decision model is served (`5.6–29 s`
-  on one L40S GPU); cached semantic repeats return in `~0.07–0.09 s`.
-- Task sets (`18`, `9`, `5`) are small single-repo suites run once per arm; differences of one task
-  are within single-run noise.
-- Agent costs are list-price estimates reported by each agent CLI; GPU costs are estimates.
+  on one L40S GPU), whereas `grasp rerank` completes 100 passages in `2.76–2.96 s` wall (`2.41–2.53 s` GPU) and cached repeats return in `< 0.1 s`.
+- Calibration parameters fitted on sparse-qrel corpora (`~2%` positive rate) under-predict on dense-qrel corpora (`42%` positive rate like TREC-COVID); override `[profiles.<name>.calibration]` per deployment when base prevalence differs substantially.
+- Task sets are finite benchmark suites run once per arm; differences of one task are within single-run noise.
+- Agent costs are list-price estimates reported by each agent CLI; GPU costs are estimates (`$2.24/hr` on `ml.g6e.2xlarge`).

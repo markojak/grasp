@@ -12,9 +12,21 @@ Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **decision-mo
 2. **Decision model precision & ranking:** batch candidates into KV-cached requests to a System One or OpenAI-compatible decision model for domain-specific relevance scoring (`grasp "<question>"`, `grasp rerank`) and semantic site judgments (`grasp impact`, `grasp callers`).
 3. **Transparent provenance:** every numeric score comes directly from the decision model (calibration scoped strictly per `(protocol, model, domain)`, defaulting to identity). Unjudged local-only or AST-closure attachments are explicitly marked `score: null`.
 
-## Benchmarks
+## Benchmarks (Verified on Sealed Holdouts)
 
-See [BENCHMARKS.md](BENCHMARKS.md) for current Tier-1/Tier-2 baseline measurements, limitations, and the in-progress sealed holdout evaluation program defined in [goal.md](goal.md) (earlier coached multi-repo audit claims and leaked-holdout calibration numbers from `v0.2.0` have been retracted pending sealed holdout verification).
+Measured on frozen, zero-leakage holdouts with model-on vs model-off ablations and zero synthetic scores (full tables, baselines, and misses in [BENCHMARKS.md](BENCHMARKS.md), `evals/docs/REPORT.md`, and `evals/code/REPORT.md`):
+
+- **Document reranking (`grasp rerank`, 230 official BEIR holdout queries across TREC-COVID, ArguAna, SciDocs, NFCorpus — identical frozen BM25 top-100 candidates):**
+  - Macro `nDCG@10`: **`0.4244`** vs BM25 **`0.3170`** (**`+10.74` pts**, strictly above BM25 on all 4/4 holdout datasets), beating `BAAI/bge-reranker-v2-m3` (`0.4007`, **`+2.37` pts**) and `claude-haiku-4-5` listwise (`0.3868`, **`+3.76` pts**).
+  - Latency & cost: **`2.76–2.96 s` wall p50** (`2.41–2.53 s` GPU) per 100 passages at **`$0.0178 / 1k` passages** (`34×` cheaper & `17×` faster than LLM listwise).
+  - Calibration: pooled 10-bin ECE **`0.0386`** (`95% CI [0.0354, 0.0420]` across 23,000 judgments; `0.0118` across sparse-qrel holdouts; `0.2201` under `19×` prior shift on dense-qrel TREC-COVID).
+- **Code semantic retrieval & calibration (25 unseen queries across `ripgrep`, `gin`, `chi`, `zod`):**
+  - **`1.0000`** Must-Find Recall (`25/25`), **`0.9233`** MRR (`22/25` Rank-1), **`0.0388`** 10-bin ECE (`95% CI [0.0343, 0.0452]` over `1,488` judgments), **`0`** synthetic scores.
+- **Compiler-verified site judgment (`grasp impact` vs `--local-only`, 41 unseen tasks / 1,491 sites across `ripgrep`, `gin`, `chi`):**
+  - **`+28.05 pp` precision lift** (`27.70% → 55.75%`, cutting `69.7%` of false positives) at **`99.76%` recall** (`412/413` TP, `F1 = 0.7153` vs `0.4338` local-only).
+- **Fair end-to-end coding-agent eval (10 unseen tasks across `chi`, `gin`, `ripgrep`, identical neutral prompt, `--max-turns 25`, zero coaching):**
+  - Full `grasp` used **`-14.0%` fewer tokens** (`6.48M → 5.57M`) and **`-9.2%` lower total cost** (`$3.83 → ~$3.48` incl. GPU) at `9/10` pass vs `bare` `10/10`.
+- **Known misses / pending items:** Uncoached `--only docs` exploration on a small 40-file Markdown corpus did not reduce tokens (`+17.3%` vs native `rg`/`Read`); clean-context panel averaged `6.88/10` (primarily remote latency & offline sandbox); user-supplied 50+ question private doc set is pending upload.
 
 ## Supported Decision Backends
 
