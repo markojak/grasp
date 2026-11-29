@@ -154,6 +154,23 @@ pub enum PromptMode {
     ScoreChoice,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileCalibration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<crate::calibrate::BetaCalibrator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs: Option<crate::calibrate::BetaCalibrator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_judge: Option<crate::calibrate::BetaCalibrator>,
+}
+
+impl ProfileCalibration {
+    pub fn is_empty(&self) -> bool {
+        self.code.is_none() && self.docs.is_none() && self.site_judge.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thresholds {
@@ -221,6 +238,9 @@ pub struct ProfileConfig {
     pub strategy: RetrievalStrategy,
     pub prompt_mode: PromptMode,
     pub thresholds: Thresholds,
+    /// Optional per-domain Beta calibration overrides (`[profiles.<name>.calibration]`).
+    #[serde(default, skip_serializing_if = "ProfileCalibration::is_empty")]
+    pub calibration: ProfileCalibration,
 }
 
 impl Default for ProfileConfig {
@@ -250,6 +270,7 @@ impl Default for ProfileConfig {
             strategy: RetrievalStrategy::Hybrid,
             prompt_mode: PromptMode::Noul,
             thresholds: Thresholds::default(),
+            calibration: ProfileCalibration::default(),
         }
     }
 }

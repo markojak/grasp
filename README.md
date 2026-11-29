@@ -1,33 +1,20 @@
 # grasp
 
-<p align="center"><img src="assets/hero.gif" alt="grasp showing instant zero-model-call AST impact analysis (grasp impact request_hash --depth 2) and calibrated semantic code retrieval on its own repository: 100% call sites, 95.8% must-find recall, 1.00 MRR, -87% tokens on hard multi-repo audits" width="100%"></p>
+Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **decision-model retrieval, reranking, and semantic code/document judgment** powered by any **System 1** or **OpenAI-compatible** decision model.
 
-Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **instant AST-enriched symbol impact, caller & regex analysis (0 model calls)** and **calibrated semantic code retrieval** powered by any **System 1** or **OpenAI-compatible** decision model.
-
-`grasp` pairs a zero-allocation SIMD local Rust engine (parallel directory walks, ripgrep-style `-g`/`--glob`, native Tree-sitter parsing across TypeScript/TSX/JavaScript/Rust/Python/Go/Astro/C, depth 1–3 call graphs, guard/reachability analysis, and exact barrel/`package.json`/hook linking) with Beta-calibrated decision-model retrieval (`0.958` must-find recall, `1.000` MRR, `0.011` ECE) so coding agents and developers get complete, line-numbered verbatim packets in a single call.
+`grasp` pairs a fast local Rust recall pass (parallel directory walks, ripgrep-style `-g`/`--glob`, Tree-sitter declaration parsing across TypeScript/TSX/JavaScript/Rust/Python/Go/Astro/C, heading-aware document chunking, and lexical candidate harvesting) with batched decision-model scoring and judgment so coding agents and developers get verbatim, line-numbered excerpts without synthetic scores or repo-specific heuristics.
 
 ## How It Works
 
 <p align="center"><img src="assets/how-it-works.gif" alt="Isometric animation: a 6,593-file repository, a local Rust pass that picks candidates, a decision model that scores them, and six ranked files with excerpts handed to the coding agent" width="100%"></p>
 
-1. **Instant zero-model-call AST pass (`~0.02–1.2 s`, even on the 97,387-file Linux kernel):** `grasp impact`/`def`, `grasp callers`, and `grasp grep` scan code, configs, `.hbs` templates, and docs with zero-allocation thread-local buffers and SIMD prefilters, returning full line-numbered definitions, 100% AST/comment-filtered call sites, depth-2/3 wrappers, enclosing guards, package/barrel exports, tests, and applicable `AGENTS.md` files.
-2. **Calibrated semantic retrieval (when you don't know the symbol names):** a sub-second local BM25 + Tree-sitter + import-graph pass selects candidates, and a small decision model scores them in batches with Beta-calibrated probabilities (`ECE 0.011` all / `0.0297` holdout).
-3. **One compact packet for your agent:** ranked files, verbatim line-numbered excerpts, `name@start-end` leads, and explicit exhaustiveness cues. Your coding agent reasons, edits, and tests instead of burning turns on `rg` + `Read` loops.
+1. **Local Rust recall pass (0 model calls):** walk the repository or document tree, drop ignored and secret-bearing files, harvest lexical/AST code candidates (`grasp impact --local-only`, `grasp callers --local-only`, `grasp grep`) or heading-chunked document passages.
+2. **Decision model precision & ranking:** batch candidates into KV-cached requests to a System One or OpenAI-compatible decision model for domain-specific relevance scoring (`grasp "<question>"`, `grasp rerank`) and semantic site judgments (`grasp impact`, `grasp callers`).
+3. **Transparent provenance:** every numeric score comes directly from the decision model (calibration scoped strictly per `(protocol, model, domain)`, defaulting to identity). Unjudged local-only or AST-closure attachments are explicitly marked `score: null`.
 
-## Results
+## Benchmarks
 
-<table>
-<tr>
-<td><img src="assets/claims/tokens.gif" alt="Same tasks, far fewer tokens: GPT-5.6-Sol used 87% fewer tokens (7.05M to 0.90M, 3.0x faster) on 10 hard multi-repo audits, and 27% (Sonnet 5.5) to 31% (GPT-5.6-Sol) fewer tokens than Explore subagents on 9 multi-file PRs"></td>
-<td><img src="assets/claims/frontier-lift.gif" alt="Frontier models pass more audits: Sonnet 5.5 rose from 6/10 to 10/10 (+40 points, 2.05x faster) and GPT-5.6-Sol from 7/10 to 9/10 (+20 points, 3.0x faster) across 10 multi-repo refactoring and impact audits"></td>
-</tr>
-<tr>
-<td><img src="assets/claims/completeness.gif" alt="100% call sites, calibrated recall: 100% call-site completeness (392/392 sites, 0 false positives), 1.00 MRR (18/18 Rank-1 hits), 95.8% must-find recall (+6.0 points vs v0.1), 0.011 ECE (0.0297 holdout), and 0.89s sweeps on 97,387 Linux kernel files"></td>
-<td><img src="assets/claims/smaller-models.gif" alt="Smaller models do better: Claude Haiku 4.5 went from 4/9 to 5/9 tasks and GPT-5.6-Luna from 8/9 to 9/9 across 9 multi-file PRs with zero timeouts"></td>
-</tr>
-</table>
-
-Measured across three codebases (a 6,593-file TypeScript/Astro monorepo, a 17,815-file multi-app monorepo, and a 97,387-file Linux kernel checkout) with verified disk ground truth. [BENCHMARKS.md](BENCHMARKS.md) has the exact setup, every table, and the limitations.
+See [BENCHMARKS.md](BENCHMARKS.md) for current Tier-1/Tier-2 baseline measurements, limitations, and the in-progress sealed holdout evaluation program defined in [goal.md](goal.md) (earlier coached multi-repo audit claims and leaked-holdout calibration numbers from `v0.2.0` have been retracted pending sealed holdout verification).
 
 ## Supported Decision Backends
 

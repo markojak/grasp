@@ -1,15 +1,23 @@
 //! Monotone Beta probability calibration (Kull et al., AISTATS 2017) for decision-model
 //! relevance probabilities.
 //!
-//! Raw `noul` probabilities from small 12B decision models are rank-informative (high MRR)
-//! but systematically overconfident on candidate pools (raw ECE ~0.27). Beta calibration
-//! applies the strictly monotonic transform `sigmoid(a * ln(p) - b * ln(1 - p) + c)` with
-//! `a >= 0, b >= 0`, preserving exact ranking order while mapping raw model scores to true
-//! empirical posterior relevance probabilities (`holdout ECE < 0.03`).
+//! Calibration parameters are scoped strictly to `(protocol, model, domain)` (or explicit profile
+//! configuration) and default to the identity mapping (`p -> p`) for any uncalibrated provider,
+//! model, or domain. Never apply code calibration to documents, or one model's calibration to
+//! another model.
 
+use crate::config::{ProfileCalibration, ProtocolKind};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationDomain {
+    Code,
+    Docs,
+    SiteJudge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BetaCalibrator {
     pub a: f64,
     pub b: f64,
@@ -17,9 +25,8 @@ pub struct BetaCalibrator {
 }
 
 impl BetaCalibrator {
-    /// Default parameters fitted strictly via 5-fold query-grouped cross-validation on the
-    /// Tier-1 development split (`l2 = 5e-4`), zero holdout leakage.
-    pub const fn systemone_default() -> Self {
+    /// Named calibration parameters for the System One `12b` model on code retrieval (`Code` domain).
+    pub const fn systemone_12b_code() -> Self {
         Self {
             a: 0.7295,
             b: 1.4501,
@@ -27,12 +34,39 @@ impl BetaCalibrator {
         }
     }
 
-    /// Identity mapping (`p -> p`) when calibration is bypassed.
+    /// Identity mapping (`p -> p`) used for all uncalibrated providers, models, and domains.
     pub const fn identity() -> Self {
         Self {
             a: 1.0,
             b: 1.0,
             c: 0.0,
+        }
+    }
+
+    /// Resolve calibration strictly by `(protocol, model, domain)` with optional profile override.
+    /// Unknown models/providers/domains always fall back to `identity()`.
+    pub fn for_model(
+        protocol: ProtocolKind,
+        model: &str,
+        domain: CalibrationDomain,
+        profile_override: Option<&ProfileCalibration>,
+    ) -> Self {
+        if let Some(ov) = profile_override {
+            let explicit = match domain {
+                CalibrationDomain::Code => ov.code,
+                CalibrationDomain::Docs => ov.docs,
+                CalibrationDomain::SiteJudge => ov.site_judge,
+            };
+            if let Some(cal) = explicit {
+                return cal;
+            }
+        }
+        let norm_model = model.trim().to_ascii_lowercase();
+        match (protocol, norm_model.as_str(), domain) {
+            (ProtocolKind::SystemOne, "12b" | "erica-12b", CalibrationDomain::Code) => {
+                Self::systemone_12b_code()
+            }
+            _ => Self::identity(),
         }
     }
 
@@ -46,7 +80,7 @@ impl BetaCalibrator {
 
 impl Default for BetaCalibrator {
     fn default() -> Self {
-        Self::systemone_default()
+        Self::identity()
     }
 }
 
@@ -56,7 +90,7 @@ mod tests {
 
     #[test]
     fn beta_calibrator_is_strictly_monotonic_and_debiases_overconfidence() {
-        let cal = BetaCalibrator::systemone_default();
+        let cal = BetaCalibrator::systemone_12b_code();
         let grid = [0.05, 0.25, 0.50, 0.70, 0.85, 0.92, 0.96, 0.99];
         let mut prev = -1.0;
         for &p in &grid {
@@ -65,9 +99,70 @@ mod tests {
             assert!((0.0..=1.0).contains(&c));
             prev = c;
         }
-        // Raw 0.70 on 12B noul corresponds to low empirical posterior; raw 0.96+ stays high.
         assert!(cal.calibrate(0.70) < 0.20);
         assert!(cal.calibrate(0.96) > 0.55);
         assert!((BetaCalibrator::identity().calibrate(0.73) - 0.73).abs() < 1e-6);
+    }
+
+    #[test]
+    fn calibration_is_strictly_scoped_to_protocol_model_and_domain() {
+        // Known (SystemOne, 12b, Code) gets its fitted parameters.
+        assert_eq!(
+            BetaCalibrator::for_model(ProtocolKind::SystemOne, "12b", CalibrationDomain::Code, None),
+            BetaCalibrator::systemone_12b_code()
+        );
+        // Never apply code calibration to docs or site_judge!
+        assert_eq!(
+            BetaCalibrator::for_model(ProtocolKind::SystemOne, "12b", CalibrationDomain::Docs, None),
+            BetaCalibrator::identity()
+        );
+        assert_eq!(
+            BetaCalibrator::for_model(
+                ProtocolKind::SystemOne,
+                "12b",
+                CalibrationDomain::SiteJudge,
+                None
+            ),
+            BetaCalibrator::identity()
+        );
+        // Never apply 12b calibration to another System One model (e.g. jev-latest) or OpenAI-chat!
+        assert_eq!(
+            BetaCalibrator::for_model(
+                ProtocolKind::SystemOne,
+                "jev-latest",
+                CalibrationDomain::Code,
+                None
+            ),
+            BetaCalibrator::identity()
+        );
+        assert_eq!(
+            BetaCalibrator::for_model(
+                ProtocolKind::OpenAiChat,
+                "12b",
+                CalibrationDomain::Code,
+                None
+            ),
+            BetaCalibrator::identity()
+        );
+        // Profile override wins when explicitly supplied for that domain.
+        let custom = BetaCalibrator {
+            a: 0.9,
+            b: 1.1,
+            c: -1.5,
+        };
+        let ov = ProfileCalibration {
+            code: None,
+            docs: Some(custom),
+            site_judge: None,
+        };
+        assert_eq!(
+            BetaCalibrator::for_model(
+                ProtocolKind::SystemOne,
+                "12b",
+                CalibrationDomain::Docs,
+                Some(&ov)
+            ),
+            custom
+        );
     }
 }

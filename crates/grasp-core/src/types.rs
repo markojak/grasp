@@ -83,13 +83,28 @@ pub struct SourceDecision {
     pub score: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceOrigin {
+    /// Scored directly by the decision model.
+    #[default]
+    Model,
+    /// Attached deterministically via AST definition closure (not judged by the model).
+    AstClosure,
+    /// Returned from lexical BM25 fallback when budget/timeout prevented model evaluation.
+    LexicalFallback,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEvidence {
     pub path: String,
     pub content_hash: String,
-    pub score: f64,
+    /// Calibrated decision-model probability, or `None` when the item was not judged by the model.
+    pub score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_score: Option<f64>,
+    #[serde(default)]
+    pub origin: EvidenceOrigin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<f64>,
     pub roles: Vec<String>,
@@ -103,6 +118,12 @@ pub struct FileEvidence {
     pub source_decisions: Vec<SourceDecision>,
     pub leads: Vec<ReadingLead>,
     pub source_omitted: bool,
+}
+
+impl FileEvidence {
+    pub fn score_or_zero(&self) -> f64 {
+        self.score.unwrap_or(0.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

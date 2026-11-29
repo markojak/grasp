@@ -35,7 +35,6 @@ const DEPENDENCY_DIRS: &[&str] = &[
     ".nuxt",
     ".turbo",
     ".astro",
-    ".wrangler",
 ];
 
 const SENSITIVE_NAMES: &[&str] = &[
@@ -943,8 +942,7 @@ impl RepoFilesystem {
             }
         }
 
-        // Expand depth-1 directories one level further so giant top-level trees (`drivers/*`
-        // in Linux, `apps/*` + `packages/*` in monorepos) distribute across ALL CPU cores!
+        // Expand depth-1 directories one level further so large subtrees distribute across all CPU cores!
         let mut work_roots: Vec<(String, String)> = Vec::new();
         for top in top_dirs {
             if self.cancelled.load(Ordering::Relaxed) {
@@ -977,8 +975,8 @@ impl RepoFilesystem {
             }
         }
 
-        // Walk all depth-2 subtrees in parallel with rayon so 97k-file repos (Linux kernel,
-        // 18k-file monorepo) utilize every core evenly and match ripgrep walk latency!
+        // Walk all depth-2 subtrees in parallel with rayon so large repositories
+        // utilize every core evenly and keep walk latency low!
         struct SubtreeWalk {
             top: String,
             files: usize,

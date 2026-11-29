@@ -355,7 +355,7 @@ enum Commands {
     },
     /// Find 100% of non-comment code definitions, imports, and call sites for one or more comma-separated symbols (0 model calls)
     Callers {
-        /// Symbol identifier(s) to trace, comma-separated (e.g. `verifyTurnstile` or `passportPilotOff,passportPilotGate`)
+        /// Symbol identifier(s) to trace, comma-separated (e.g. `validateToken` or `parseHeader,parseBody`)
         symbol: String,
         /// Target repository directory (defaults to current working directory)
         root: Option<PathBuf>,
@@ -373,7 +373,7 @@ enum Commands {
     /// Show full definition body, 100% of AST/comment-filtered call sites + string bindings, tests, and AGENTS.md for one or more comma-separated symbols (0 model calls)
     #[command(visible_alias = "def")]
     Impact {
-        /// Symbol identifier(s) to inspect, comma-separated (e.g. `verifyTurnstile` or `receive_fd,receive_fd_replace`)
+        /// Symbol identifier(s) to inspect, comma-separated (e.g. `validateToken` or `parse_header,parse_body`)
         symbol: String,
         /// Target repository directory (defaults to current working directory)
         root: Option<PathBuf>,
@@ -386,7 +386,7 @@ enum Commands {
         /// Maximum lines to show per definition body (0 = unlimited; default 200)
         #[arg(long, default_value_t = 200)]
         max_def_lines: usize,
-        /// Optional accompanying regex pattern to also sweep across text/template/JSON/config files (e.g. `--grep 'cf-turnstile-response'`)
+        /// Optional accompanying regex pattern to also sweep across text/template/JSON/config files (e.g. `--grep 'x-request-id'`)
         #[arg(long = "grep", value_name = "PATTERN")]
         grep_pat: Option<String>,
         /// Also include documentation files (`*.md`, `*.rst`) in `--grep` sweeps

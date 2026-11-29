@@ -29,9 +29,13 @@ jobs:
           ./target/release/grasp files .
       - name: Verify embedded SKILL.md parity
         run: diff -u crates/grasp-cli/assets/SKILL.md skills/grasp/SKILL.md
-      - name: Hygiene check
+      - name: Hygiene & anti-overfitting check
         run: |
-          if git grep -iE 'execute-api\.[a-z0-9-]+\.amazonaws\.com|/Users/[a-zA-Z0-9._-]+/workspace|LOGIN_TE|LGATE|feat-router|dunepages' -- ':!.github/workflows/ci.yml'; then
+          if git grep -iE 'execute-api\.[a-z0-9-]+\.amazonaws\.com|/Users/[a-zA-Z0-9._-]+/workspace|LOGIN_TE|LGATE|feat-router|dunepages' -- ':!.github/workflows/ci.yml' ':!program.md' ':!implementation-log.md' ':!goal.md' ':!evals/' ':!BENCHMARKS.md'; then
             echo "Found private endpoint, internal identifier, or local workspace path in tracked files."
+            exit 1
+          fi
+          if git grep -iE 'wrangler|turnstile|lsm_hook|bpf_lsm|prog_tests|skel\.h|call_int_hook|BTF_SET_START|BTF_ID|verifyTurnstile|receive_fd|passportPilot|resolveGates|featFlag|security_file_|security_mmap_|ima_file_mmap|selftests/bpf|scifact|fiqa|nfcorpus|trec.covid|arguana|scidocs' -- crates/ skills/; then
+            echo "Found benchmark/repo/framework/dataset-specific hardcoding under crates/ or skills/."
             exit 1
           fi

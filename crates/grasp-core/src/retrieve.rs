@@ -21,7 +21,7 @@ use crate::selection::{
 };
 use crate::syntax::{build_file_preview, inspect_source, DEFAULT_MAX_UNIT_BYTES};
 use crate::types::{
-    FileEvidence, IssueCount, ProgressSnapshot, RepositoryContext, RetrievalResult,
+    EvidenceOrigin, FileEvidence, IssueCount, ProgressSnapshot, RepositoryContext, RetrievalResult,
     RetrievalStatus, SearchCounts,
 };
 use rayon::prelude::*;
@@ -1325,7 +1325,8 @@ where
             && hash == c.content_hash
         {
             let mut f = sel.file;
-            f.score = c.score;
+            f.score = Some(c.score);
+            f.origin = EvidenceOrigin::Model;
             group_counts.insert(c.path.clone(), sel.groups);
             files.insert(c.path.clone(), f);
             continue;
@@ -1335,8 +1336,9 @@ where
             FileEvidence {
                 path: c.path.clone(),
                 content_hash: c.content_hash.clone(),
-                score: c.score,
+                score: Some(c.score),
                 raw_score: None,
+                origin: EvidenceOrigin::Model,
                 priority: None,
                 roles: Vec::new(),
                 selected: Vec::new(),
@@ -2022,10 +2024,11 @@ where
         if is_tiny_stub_file && !is_doc {
             role_adj -= 0.14;
         }
+        let fs = f.score_or_zero();
         let base = match f.priority {
-            Some(p) if max_decl > 0.0 => 0.38 * f.score + 0.32 * p + 0.30 * max_decl,
-            Some(p) => 0.50 * f.score + 0.50 * p,
-            None => f.score * 0.80,
+            Some(p) if max_decl > 0.0 => 0.38 * fs + 0.32 * p + 0.30 * max_decl,
+            Some(p) => 0.50 * fs + 0.50 * p,
+            None => fs * 0.80,
         };
         base + excerpt_boost + role_adj
     };
@@ -2035,8 +2038,8 @@ where
             .partial_cmp(&rank_key(a))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
-                b.score
-                    .partial_cmp(&a.score)
+                b.score_or_zero()
+                    .partial_cmp(&a.score_or_zero())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| a.path.cmp(&b.path))
@@ -2064,7 +2067,7 @@ where
                 MAX_FILES_SECONDARY_PKG
             };
             let cnt = pkg_counts.entry(pkg).or_insert(0);
-            if *cnt < cap || f.score >= 0.88 {
+            if *cnt < cap || f.score_or_zero() >= 0.88 {
                 *cnt += 1;
                 primary.push(f);
             } else {
@@ -2115,11 +2118,12 @@ where
     if strategy == RetrievalStrategy::Hybrid && strong_excerpt_files >= 3 {
         let mut kept = Vec::with_capacity(final_files.len());
         for (idx, f) in final_files.into_iter().enumerate() {
+            let f_sc = f.score_or_zero();
             let in_primary_pkg = !primary_pkg_final.is_empty()
                 && package_prefix(&f.path) == primary_pkg_final
-                && f.score >= thresholds.admit + 0.05;
+                && f_sc >= thresholds.admit + 0.05;
             if f.priority.is_some_and(|p| p < 0.30)
-                && f.score < 0.85
+                && f_sc < 0.85
                 && !in_primary_pkg
                 && f.excerpts.is_empty()
                 && !stem_matches_query(&f.path)
@@ -2129,7 +2133,7 @@ where
             }
             if idx < 4
                 || !f.excerpts.is_empty()
-                || f.score >= tail_keep_threshold
+                || f_sc >= tail_keep_threshold
                 || in_primary_pkg
                 || stem_matches_query(&f.path)
             {
@@ -2149,13 +2153,13 @@ where
         && !bm25_fallback_seeds.is_empty()
         && (issues.contains_key("request-limit") || cancelled.load(Ordering::Relaxed))
     {
-        for (idx, (path, content_hash)) in bm25_fallback_seeds.into_iter().enumerate() {
-            let synth_score = round4((0.55 - idx as f64 * 0.03).max(0.35));
+        for (path, content_hash) in bm25_fallback_seeds {
             final_files.push(FileEvidence {
                 path,
                 content_hash,
-                score: synth_score,
+                score: None,
                 raw_score: None,
+                origin: EvidenceOrigin::LexicalFallback,
                 priority: None,
                 roles: Vec::new(),
                 selected: Vec::new(),
@@ -2285,7 +2289,9 @@ where
                         end_line: u.range.end_line,
                         source_byte_start: u.partial.then_some(u.source_byte_start),
                         source_byte_end: u.partial.then_some(u.source_byte_end),
-                        score: round4((fe.score * 0.7 + bonus + body_adj + kind_adj).clamp(0.05, 0.99)),
+                        score: round4(
+                            (fe.score_or_zero() * 0.7 + bonus + body_adj + kind_adj).clamp(0.05, 0.99),
+                        ),
                     }
                 })
                 .collect();
@@ -2333,10 +2339,12 @@ where
         })
         .collect();
 
-    let calibrator = match evaluator.profile().protocol {
-        crate::config::ProtocolKind::SystemOne => crate::calibrate::BetaCalibrator::systemone_default(),
-        crate::config::ProtocolKind::OpenAiChat => crate::calibrate::BetaCalibrator::identity(),
-    };
+    let calibrator = crate::calibrate::BetaCalibrator::for_model(
+        evaluator.profile().protocol,
+        &evaluator.profile().model,
+        crate::calibrate::CalibrationDomain::Code,
+        Some(&evaluator.profile().calibration),
+    );
 
     for fe in &mut final_files {
         // Zero-cost intra- & cross-file call-graph closure on files with Stage 3 excerpts.
@@ -2361,19 +2369,20 @@ where
                 &query_terms,
             );
         }
-        let raw_s = round4(fe.score);
-        fe.raw_score = Some(raw_s);
-        fe.score = round4(calibrator.calibrate(raw_s));
+        if let Some(raw_val) = fe.score {
+            let raw_s = round4(raw_val);
+            fe.raw_score = Some(raw_s);
+            fe.score = Some(round4(calibrator.calibrate(raw_s)));
+        }
         fe.priority = fe.priority.map(round4);
         for l in &mut fe.leads {
             l.score = round4(l.score);
         }
     }
 
-    // Zero-cost cross-file definition closure: if the top returned excerpts call a query-relevant
-    // function/helper whose defining file isn't in `final_files` yet (e.g. `featFlag(...)` or
-    // `verifyTurnstile(...)`), locate its definition via fast parallel scan and attach its
-    // exact defining block (up to 2 defining files, 0 extra model calls!).
+    // Zero-cost cross-file definition closure: if top returned excerpts call a query-relevant
+    // helper whose defining file isn't in `final_files` yet, attach its defining block explicitly
+    // labeled `origin: AstClosure` with `score: None` (never fabricating a model probability!).
     if strategy == RetrievalStrategy::Hybrid && !all_code_paths.is_empty() && !final_files.is_empty()
     {
         let existing_paths: HashSet<String> = final_files.iter().map(|f| f.path.clone()).collect();
@@ -2434,13 +2443,13 @@ where
                     .map(|u| (u.range.start_line, u.range.end_line.min(u.range.start_line + 80), u.name.clone()))
                     .unwrap_or_else(|| (def.line, (def.line + 30).min(all_lines.len()), sym.clone()));
                 let src = all_lines[s.saturating_sub(1)..e.min(all_lines.len())].join("\n");
-                let def_score = round4(calibrator.calibrate(0.91));
                 final_files.push(FileEvidence {
                     path: snap.path.clone(),
                     content_hash: snap.content_hash.clone(),
-                    score: def_score,
-                    raw_score: Some(0.91),
-                    priority: Some(0.85),
+                    score: None,
+                    raw_score: None,
+                    origin: EvidenceOrigin::AstClosure,
+                    priority: None,
                     roles: vec!["implementation".into()],
                     selected: vec![crate::types::EvidenceRange {
                         start_line: s,
@@ -2622,7 +2631,7 @@ where
                 });
             }
         } else if !query_terms.is_empty() {
-            // Non-AST config/YAML files (e.g. `.github/workflows/*.yml`, `wrangler.jsonc`):
+            // Non-AST config/YAML files (e.g. `.github/workflows/*.yml`, JSON/TOML configs):
             // extract the highest query-matching window.
             let win_len = max_snippet_lines.min(file_lines.len());
             let lower_lines: Vec<String> = file_lines.iter().map(|l| l.to_lowercase()).collect();

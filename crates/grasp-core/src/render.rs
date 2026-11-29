@@ -963,6 +963,14 @@ pub fn render_result_grep(result: &RetrievalResult) -> String {
         } else {
             f.roles.join(",")
         };
+        let score_tag = match f.score {
+            Some(p) => format!("p={p:.2}"),
+            None => match f.origin {
+                crate::types::EvidenceOrigin::AstClosure => "not judged by model — ast_closure".into(),
+                crate::types::EvidenceOrigin::LexicalFallback => "not judged by model — lexical_fallback".into(),
+                crate::types::EvidenceOrigin::Model => "unscored".into(),
+            },
+        };
         if !f.excerpts.is_empty() {
             for ex in &f.excerpts {
                 let sym = f
@@ -972,24 +980,23 @@ pub fn render_result_grep(result: &RetrievalResult) -> String {
                     .map(|l| inline_label(&l.name))
                     .unwrap_or_else(|| "block".to_string());
                 lines.push(format!(
-                    "{}:{}-{}: {} — {} (p={:.2})",
-                    f.path, ex.start_line, ex.end_line, sym, role, f.score
+                    "{}:{}-{}: {} — {} ({score_tag})",
+                    f.path, ex.start_line, ex.end_line, sym, role
                 ));
             }
         } else if !f.leads.is_empty() {
             for l in f.leads.iter().take(4) {
                 lines.push(format!(
-                    "{}:{}-{}: {} — {} (p={:.2})",
+                    "{}:{}-{}: {} — {} ({score_tag})",
                     f.path,
                     l.start_line,
                     l.end_line,
                     inline_label(&l.name),
-                    role,
-                    f.score
+                    role
                 ));
             }
         } else {
-            lines.push(format!("{}:1: — {} (p={:.2})", f.path, role, f.score));
+            lines.push(format!("{}:1: — {} ({score_tag})", f.path, role));
         }
     }
     for sw in &result.caller_sweeps {
@@ -1132,8 +1139,9 @@ mod tests {
             files: vec![FileEvidence {
                 path: "src/a.rs".into(),
                 content_hash: "abc".into(),
-                score: 0.9,
+                score: Some(0.9),
                 raw_score: None,
+                origin: crate::types::EvidenceOrigin::Model,
                 priority: Some(0.9),
                 roles: vec!["implementation".into()],
                 selected: vec![],

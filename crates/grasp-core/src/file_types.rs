@@ -183,15 +183,12 @@ pub fn classify_file(path: &str, shebang_line: Option<&str>) -> FileType {
             | "composer.json"
             | "deno.json"
             | "deno.jsonc"
-            | "wrangler.json"
-            | "wrangler.jsonc"
             | "biome.json"
             | "biome.jsonc"
             | "turbo.json"
             | "vitest.config.ts"
             | "astro.config.mjs"
             | ".dev.vars.example"
-            | ".gitward.json"
     ) || name.starts_with(".env.")
         || name.starts_with(".dev.vars.")
         || is_json_config(&name)
@@ -264,6 +261,7 @@ fn is_json_config(name: &str) -> bool {
         || name.starts_with("jsconfig")
         || name.ends_with(".config.json")
         || name.ends_with(".config.jsonc")
+        || name.ends_with(".jsonc")
 }
 
 #[cfg(test)]
@@ -274,7 +272,7 @@ mod tests {
     fn classifies_common_files_and_shebangs() {
         assert_eq!(classify_file("src/main.rs", None), FileType::Code);
         assert_eq!(classify_file("apps/web/index.astro", None), FileType::Code);
-        assert_eq!(classify_file("wrangler.jsonc", None), FileType::Config);
+        assert_eq!(classify_file("app.config.jsonc", None), FileType::Config);
         assert_eq!(classify_file("tsconfig.base.json", None), FileType::Config);
         assert_eq!(classify_file("data/users.json", None), FileType::Data);
         assert_eq!(classify_file("README.md", None), FileType::Docs);

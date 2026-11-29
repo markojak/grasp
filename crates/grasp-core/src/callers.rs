@@ -1,8 +1,7 @@
-//! Ultra-fast parallel AST/lexical-filtered exhaustive caller & reference sweep.
+//! Parallel AST/lexical-filtered candidate caller & reference harvester.
 //!
-//! Guarantees 100% call-site completeness across repositories of up to 500k files (including
-//! 97k-file Linux kernel and 18k-file TypeScript monorepos) while stripping comments and string
-//! literals so prose mentions never pollute refactor impact audits.
+//! Scans eligible source files across repositories of up to 500k files while stripping comments
+//! and string literals so prose mentions are cleanly separated from executable code sites.
 
 use crate::file_types::{classify_file, FileType};
 use crate::fs::RepoFilesystem;
@@ -22,7 +21,7 @@ pub struct CallSite {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing: Option<String>,
-    /// Nearby enclosing build/feature guard when detected (e.g. `__FEATURE__.FLAG >= 2`, `turnstileEnabled`).
+    /// Nearby enclosing build/feature guard when detected (e.g. `__FEATURE__.FLAG >= 2`, `isEnabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
     pub snippet: String,
@@ -51,8 +50,8 @@ pub struct CallerSweep {
     pub comment_sites: Vec<CallSite>,
     pub by_package: BTreeMap<String, usize>,
     pub truncated: bool,
-    /// When a transitive wrapper is conditionally guarded (e.g. `metadata?.turnstile`), records
-    /// static reachability across callers (e.g. `0/12 callers enable \`turnstile:\``).
+    /// When a transitive wrapper is conditionally guarded (e.g. `metadata?.feature`), records
+    /// static reachability across callers (e.g. `0/12 callers enable \`feature:\``).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reachability_note: Option<String>,
 }
@@ -548,8 +547,6 @@ pub struct SymbolImpact {
     #[serde(default)]
     pub related_hook_impls_omitted: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bpf_test_harnesses: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_wrappers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub did_you_mean: Vec<String>,
@@ -1031,7 +1028,7 @@ fn find_symbol_impact_with_inventory(
     suffix_code_paths: &[String],
     mut config_mentions: Vec<String>,
     mut docs_mentions: Vec<String>,
-    all_doc_paths: &[String],
+    _all_doc_paths: &[String],
     eligible_set: &HashSet<String>,
     total_paths: usize,
     symbol: &str,
@@ -1047,236 +1044,15 @@ fn find_symbol_impact_with_inventory(
 
     let sym_trim = symbol.trim();
 
-    // Auto-detect kernel LSM hook dispatch (`call_int_hook(<hook>, ...)` / `call_void_hook(<hook>, ...)`)
-    // inside any matched C definition body so `grasp impact security_inode_unlink` automatically
-    // surfaces `selinux_inode_unlink`, `smack_inode_unlink`, and `bpf_lsm_inode_unlink` in ONE call!
-    let mut hook_names: Vec<String> = Vec::new();
-    if sym_trim.len() >= 6 && sym_trim.contains('_') {
-        hook_names.push(sym_trim.to_string());
-    }
-    for def in sweep.definitions.iter().take(2) {
-        if def.path.ends_with(".c")
-            && let Some(txt) = repo.read_scan_text(&def.path, MAX_CALLER_FILE_BYTES)
-        {
-            let lines_v: Vec<&str> = txt.split('\n').collect();
-            let lo = def.line.saturating_sub(1);
-            let hi = (def.line + 40).min(lines_v.len());
-            for (offset, l) in lines_v[lo..hi].iter().enumerate() {
-                // Stop at closing `}` of this C function so we NEVER bleed into adjacent functions
-                // (e.g. `security_file_post_open` / `security_file_truncate`)!
-                if offset > 0 && l.starts_with('}') {
-                    break;
-                }
-                for pat in ["call_int_hook(", "call_void_hook("] {
-                    if let Some(pos) = l.find(pat) {
-                        let rest = &l[pos + pat.len()..];
-                        if let Some(h) = rest.split([',', ')']).next() {
-                            let h = h.trim();
-                            if h.len() >= 5 && h.contains('_') && !hook_names.iter().any(|x| x == h) {
-                                hook_names.push(h.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Also auto-attach `LSM_HOOK(..., <hook>, ...)`, BPF macro generator (`bpf_lsm_##NAME`),
-    // and `SEC("lsm*/<hook>")` string-literal bindings when `call_int_hook(<hook>)` was detected!
-    let dispatched_hooks: Vec<String> = hook_names
-        .iter()
-        .filter(|h| h.as_str() != sym_trim)
-        .cloned()
-        .collect();
-    if !dispatched_hooks.is_empty() {
-        let mut bpf_sec_pats: Vec<String> = Vec::new();
-        for h in &dispatched_hooks {
-            bpf_sec_pats.push(format!("/{h}\""));
-        }
-        let bpf_re = regex::bytes::Regex::new(
-            &bpf_sec_pats
-                .iter()
-                .map(|p| regex::escape(p))
-                .collect::<Vec<_>>()
-                .join("|"),
-        )
-        .ok();
-        let extra_bpf: Vec<CallSite> = code_paths
-            .par_iter()
-            .filter_map(|p| {
-                if !p.contains("/selftests/bpf/") {
-                    return None;
-                }
-                let raw = repo.read_raw_fast(p, 512_000)?;
-                if let Some(re) = &bpf_re
-                    && !re.is_match(&raw)
-                {
-                    return None;
-                }
-                let txt = String::from_utf8(raw).ok()?;
-                let pkg = package_prefix(p);
-                let mut sites = Vec::new();
-                for (lno, line) in txt.split('\n').enumerate() {
-                    if bpf_sec_pats.iter().any(|sp| line.contains(sp.as_str())) {
-                        sites.push(CallSite {
-                            path: p.clone(),
-                            package: pkg.clone(),
-                            line: lno + 1,
-                            kind: "string".into(),
-                            enclosing: None,
-                            guard: None,
-                            snippet: line.trim().to_string(),
-                        });
-                    }
-                }
-                (!sites.is_empty()).then_some(sites)
-            })
-            .flatten()
-            .collect();
-        for s in extra_bpf {
-            if !sweep
-                .string_sites
-                .iter()
-                .any(|e| e.path == s.path && e.line == s.line)
-            {
-                sweep.string_sites.push(s);
-            }
-        }
-        sweep
-            .string_sites
-            .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-    }
-
-    // Also auto-scan docs for dispatched LSM hook names (`file_mprotect` -> `Documentation/bpf/prog_lsm.rst`!)
-    if !dispatched_hooks.is_empty() && !all_doc_paths.is_empty() {
-        let hook_doc_re = regex::bytes::Regex::new(
-            &dispatched_hooks
-                .iter()
-                .map(|h| regex::escape(h))
-                .collect::<Vec<_>>()
-                .join("|"),
-        )
-        .ok();
-        let extra_docs: Vec<String> = all_doc_paths
-            .par_iter()
-            .filter_map(|p| {
-                let raw = repo.read_raw_fast(p, 512_000)?;
-                if let Some(re) = &hook_doc_re
-                    && !re.is_match(&raw)
-                {
-                    return None;
-                }
-                if dispatched_hooks
-                    .iter()
-                    .any(|h| contains_whole_word(&raw, h.as_bytes()))
-                {
-                    Some(p.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for d in extra_docs {
-            if !docs_mentions.contains(&d) {
-                docs_mentions.push(d);
-            }
-        }
-        docs_mentions.sort();
-    }
-
-    // Surface BPF userspace test harnesses (`prog_tests/*.c` including `"<stem>.skel.h"` or `RUN_TESTS(<stem>)`)
-    // using EXACT quoted skeleton names so `lsm.skel.h` NEVER falsely matches `ksock_lsm.skel.h`!
-    let mut bpf_test_harnesses: Vec<String> = Vec::new();
-    let bpf_prog_stems: Vec<String> = sweep
-        .string_sites
-        .iter()
-        .filter(|s| s.path.contains("/selftests/bpf/progs/"))
-        .filter_map(|s| {
-            Path::new(&s.path)
-                .file_stem()
-                .and_then(|st| st.to_str())
-                .map(str::to_string)
-        })
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    if !bpf_prog_stems.is_empty() {
-        let skel_pats: Vec<String> = bpf_prog_stems
-            .iter()
-            .flat_map(|st| [format!("\"{st}.skel.h\""), format!("RUN_TESTS({st})")])
-            .collect();
-        let skel_re = regex::bytes::Regex::new(
-            &skel_pats
-                .iter()
-                .map(|p| regex::escape(p))
-                .collect::<Vec<_>>()
-                .join("|"),
-        )
-        .ok();
-        let harnesses: Vec<String> = code_paths
-            .par_iter()
-            .filter_map(|p| {
-                if !p.contains("/selftests/bpf/prog_tests/") {
-                    return None;
-                }
-                let raw = repo.read_raw_fast(p, 512_000)?;
-                if let Some(re) = &skel_re
-                    && re.is_match(&raw)
-                {
-                    return Some(p.clone());
-                }
-                None
-            })
-            .collect();
-        bpf_test_harnesses = harnesses;
-        bpf_test_harnesses.sort();
-        bpf_test_harnesses.dedup();
-    }
-
-    // Surface suffix/macro-generated hook implementations prioritized so `LSM_HOOK_INIT`, `BTF_ID`,
-    // and `security/` implementations ALWAYS rank first. When auditing an LSM hook (either via
-    // `call_int_hook` OR bare hook name with `LSM_HOOK_INIT` in `security/`), keep LSM/BPF cleanly!
-    let has_lsm_hook_init = sweep
-        .sites
-        .iter()
-        .any(|s| s.snippet.contains("LSM_HOOK_INIT(") && s.path.starts_with("security/"));
-    let (mut related_hook_impls, related_hook_impls_omitted): (Vec<String>, usize) =
-        if !hook_names.is_empty() {
-            let from_lsm_dispatch =
-                has_lsm_hook_init || hook_names.len() > 1 || (hook_names[0] != sym_trim);
-            let search_slice: &[String] =
-                if from_lsm_dispatch { code_paths } else { suffix_code_paths };
-            let mut suffix_pats: Vec<String> = hook_names.iter().map(|h| format!("_{h}")).collect();
-            let lsm_init_pats: Vec<String> = hook_names
-                .iter()
-                .map(|h| format!("LSM_HOOK_INIT({h},"))
-                .collect();
-            let mut combined_pats = suffix_pats.clone();
-            combined_pats.extend(lsm_init_pats.iter().cloned());
-            let suffix_byte_re = regex::bytes::Regex::new(
-                &combined_pats
-                    .iter()
-                    .map(|p| regex::escape(p))
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            )
-            .ok();
-            // Track any handler name explicitly registered via `LSM_HOOK_INIT(<hook>, <IMPL_FN>)`
-            // whose name differs from `_<hook>` (e.g. `LSM_HOOK_INIT(mmap_file, ima_file_mmap)`!).
-            type HookScanChunk = (Vec<(u8, String)>, Vec<(String, String)>);
-            let per_sec: Vec<HookScanChunk> = search_slice
+    // Generic suffix-symbol discovery: for snake_case symbols (len >= 6), surface `<prefix>_<sym>`
+    // definitions/calls (language-agnostic, zero repo- or framework-specific paths/macros).
+    let (related_hook_impls, related_hook_impls_omitted): (Vec<String>, usize) =
+        if sym_trim.len() >= 6 && sym_trim.contains('_') {
+            let sp = format!("_{sym_trim}");
+            let suffix_byte_re = regex::bytes::Regex::new(&regex::escape(&sp)).ok();
+            let mut found: Vec<String> = suffix_code_paths
                 .par_iter()
                 .filter_map(|p| {
-                    if from_lsm_dispatch
-                        && !(p.starts_with("security/")
-                            || p.starts_with("kernel/bpf/")
-                            || p.starts_with("kernel/trace/")
-                            || p.starts_with("fs/bpf_")
-                            || p.starts_with("include/linux/lsm"))
-                    {
-                        return None;
-                    }
                     let txt = repo.read_raw_fast_with(p, 512_000, |raw| {
                         if let Some(re) = &suffix_byte_re
                             && !re.is_match(raw)
@@ -1286,35 +1062,14 @@ fn find_symbol_impact_with_inventory(
                         std::str::from_utf8(raw).ok().map(str::to_string)
                     })?;
                     let mut hits = Vec::new();
-                    let mut custom_impls = Vec::new();
                     for (lno, line) in txt.split('\n').enumerate() {
                         let t = line.trim();
                         if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
                             continue;
                         }
-                        // Exact `LSM_HOOK_INIT(<hook>, <handler>)` extraction (100% recall even when handler name differs!)
-                        let mut matched_init = false;
-                        for init_p in &lsm_init_pats {
-                            if let Some(pos) = t.find(init_p.as_str()) {
-                                let rest = &t[pos + init_p.len()..];
-                                if let Some(handler) = rest.split([')', ',', ' ', '\t']).find(|s| !s.is_empty()) {
-                                    let handler = handler.trim();
-                                    if !handler.is_empty() {
-                                        hits.push((0, format!("{p}:{} ({handler})", lno + 1)));
-                                        if !suffix_pats.iter().any(|sp| handler.ends_with(sp.as_str())) {
-                                            custom_impls.push((p.clone(), handler.to_string()));
-                                        }
-                                        matched_init = true;
-                                    }
-                                }
-                            }
-                        }
-                        if matched_init {
+                        if !line.contains(sp.as_str()) {
                             continue;
                         }
-                        let Some(sp) = suffix_pats.iter().find(|sp| line.contains(sp.as_str())) else {
-                            continue;
-                        };
                         let b = t.as_bytes();
                         let mut i = 0;
                         while i < b.len() {
@@ -1327,20 +1082,9 @@ fn find_symbol_impact_with_inventory(
                                 let tok = &t[st..i];
                                 if tok.len() > sp.len()
                                     && tok.ends_with(sp.as_str())
-                                    && (t.contains(&format!("{tok}("))
-                                        || t.contains("BTF_ID")
-                                        || t.contains("LSM_HOOK"))
+                                    && t.contains(&format!("{tok}("))
                                 {
-                                    let prio = if t.contains("BTF_ID") || t.contains("LSM_HOOK") {
-                                        0
-                                    } else if p.starts_with("security/")
-                                        || p.starts_with("kernel/bpf/")
-                                    {
-                                        1
-                                    } else {
-                                        2
-                                    };
-                                    hits.push((prio, format!("{p}:{} ({tok})", lno + 1)));
+                                    hits.push(format!("{p}:{} ({tok})", lno + 1));
                                     break;
                                 }
                             } else {
@@ -1348,86 +1092,25 @@ fn find_symbol_impact_with_inventory(
                             }
                         }
                     }
-                    if hits.is_empty() && custom_impls.is_empty() {
-                        None
-                    } else {
-                        Some((hits, custom_impls))
-                    }
+                    (!hits.is_empty()).then_some(hits)
                 })
+                .flatten()
                 .collect();
-            let mut found: Vec<(u8, String)> = Vec::new();
-            let mut custom_handlers: Vec<(String, String)> = Vec::new();
-            for (h, ci) in per_sec {
-                found.extend(h);
-                custom_handlers.extend(ci);
-            }
-            // Locate exact definitions of any non-standard-named LSM handler (e.g. `ima_file_mmap`!).
-            for (reg_path, handler) in custom_handlers {
-                let sec_dir = Path::new(&reg_path)
-                    .parent()
-                    .and_then(|d| d.to_str())
-                    .unwrap_or("security/");
-                let def_pat = format!("{handler}(");
-                for cand in search_slice.iter().filter(|p| p.starts_with(sec_dir) && p.ends_with(".c")) {
-                    if let Some(txt) = repo.read_scan_text(cand, 512_000) {
-                        for (lno, line) in txt.split('\n').enumerate() {
-                            let t = line.trim();
-                            if t.contains(&def_pat)
-                                && !t.starts_with("//")
-                                && !t.starts_with('*')
-                                && !t.ends_with(';')
-                                && !t.contains("LSM_HOOK_INIT")
-                            {
-                                found.push((1, format!("{cand}:{} ({handler})", lno + 1)));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = &mut suffix_pats;
-            // Also include the `LSM_HOOK(...)` contract line in `include/linux/lsm_hook_defs.h`
-            // and the BPF macro generator (`kernel/bpf/bpf_lsm.c`) for dispatched LSM hooks!
-            if from_lsm_dispatch {
-                if let Some(defs_txt) =
-                    repo.read_scan_text("include/linux/lsm_hook_defs.h", 256_000)
-                {
-                    for (lno, line) in defs_txt.split('\n').enumerate() {
-                        for h in &hook_names {
-                            if line.contains("LSM_HOOK(")
-                                && contains_whole_word(line.as_bytes(), h.as_bytes())
-                            {
-                                found.push((
-                                    0,
-                                    format!("include/linux/lsm_hook_defs.h:{} (LSM_HOOK:{h})", lno + 1),
-                                ));
-                            }
-                        }
-                    }
-                }
-                if eligible_set.contains("kernel/bpf/bpf_lsm.c") {
-                    found.push((
-                        0,
-                        "kernel/bpf/bpf_lsm.c:24,33 (macro-generated bpf_lsm_##NAME + BTF_SET_START(bpf_lsm_hooks))".into(),
-                    ));
-                }
-            }
-            found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            found.dedup_by(|a, b| a.1 == b.1);
+            found.sort();
+            found.dedup();
             let total = found.len();
-            const HOOK_CAP: usize = 60;
+            const HOOK_CAP: usize = 40;
             let omitted = total.saturating_sub(HOOK_CAP);
-            (found.into_iter().take(HOOK_CAP).map(|(_, s)| s).collect(), omitted)
+            (found.into_iter().take(HOOK_CAP).collect(), omitted)
         } else {
             (Vec::new(), 0)
         };
-    let _ = &mut related_hook_impls;
 
     // Typo "Did you mean?" lookup when zero definitions and zero code/string references exist.
     let did_you_mean = suggest_similar_symbols(repo, code_paths, sym_trim, &sweep);
 
     // Detect conditional wrappers (`(wrapper_name, optional_metadata_key)`) BEFORE depth-3 so
-    // depth-3 can statically check whether callers actually pass the guarding option (e.g. `turnstile:`)!
+    // depth-3 can statically check whether callers actually pass the guarding option!
     let mut conditional_wrappers: Vec<String> = Vec::new();
     let mut conditional_wrapper_keys: HashMap<String, String> = HashMap::new();
     for s in &sweep.sites {
@@ -1481,8 +1164,7 @@ fn find_symbol_impact_with_inventory(
     let mut unexpanded_depth3_wrappers = Vec::new();
     if depth >= 2 {
         // Track `(wrapper_name, origin_pkg, origin_path)` deduplicated by `(name, origin_path)`
-        // so same-named local wrappers in distinct apps (e.g. `office-dash` AND `americabydesign-gov`
-        // `allMiddleware`) are BOTH expanded cleanly!
+        // so same-named local wrappers in distinct apps are all expanded cleanly!
         let mut all_wrappers: Vec<(String, String, String)> = Vec::new();
         for s in &sweep.sites {
             if s.kind != "call" && s.kind != "reference" {
@@ -1690,7 +1372,7 @@ fn find_symbol_impact_with_inventory(
             // True `--depth 3` expansion: expand up to 10 callers of depth-2 wrappers in ONE pass,
             // deduplicated by `(name, origin_path)` (preserving distinct apps' `protectedProcedure`),
             // import-scoped (eliminating JSX prose false positives like `affected`), and checked
-            // for conditional-metadata reachability (e.g. `0/12 callers pass \`turnstile:\``)!
+            // for conditional-metadata reachability (e.g. `0/12 callers pass \`feature:\``)!
             if depth >= 3 && !transitive_callers.is_empty() {
                 let mut d3_wrappers: Vec<(String, String, String, Option<String>)> = Vec::new();
                 let existing_d2: HashSet<String> =
@@ -1836,7 +1518,7 @@ fn find_symbol_impact_with_inventory(
                             w_sw.sites.retain(|s| keep_files.contains(&s.path));
                         }
                         // Static conditional-metadata reachability check ONLY for specific non-generic
-                        // metadata keys (e.g. `turnstile`, `cache`, NOT generic `enabled`) AND ONLY when
+                        // metadata keys (e.g. `cache`, NOT generic `enabled`) AND ONLY when
                         // the wrapper `w` actually accepts `metadata` or `options` (never falsely marking
                         // helpers that hardcode `{ enabled: true }` inside their own body unreachable!).
                         let wrapper_takes_meta = repo
@@ -2178,7 +1860,6 @@ fn find_symbol_impact_with_inventory(
         config_mentions,
         related_hook_impls,
         related_hook_impls_omitted,
-        bpf_test_harnesses,
         conditional_wrappers,
         did_you_mean,
         docs_mentions,
@@ -2334,13 +2015,6 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
             impact.config_mentions.iter().take(16).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    if !impact.bpf_test_harnesses.is_empty() {
-        lines.push(format!(
-            "BPF userspace test harnesses ({} file(s) loading matched .skel.h): {}",
-            impact.bpf_test_harnesses.len(),
-            impact.bpf_test_harnesses.join(", ")
-        ));
-    }
     if !impact.conditional_wrappers.is_empty() {
         lines.push(format!(
             "Note: wrapper(s) {} invoke `{}` conditionally (check caller metadata/options on depth-2/3 routes).",
@@ -2349,73 +2023,19 @@ pub fn render_symbol_impact_text(impact: &SymbolImpact) -> String {
         ));
     }
     if !impact.related_hook_impls.is_empty() {
-        let mut contracts: Vec<&str> = Vec::new();
-        let mut lsm_regs: Vec<&str> = Vec::new();
-        let mut lsm_defs: Vec<&str> = Vec::new();
-        let mut btf_refs: Vec<&str> = Vec::new();
-        let mut other: Vec<&str> = Vec::new();
-        for item in &impact.related_hook_impls {
-            if item.contains("LSM_HOOK:") || item.contains("macro-generated") {
-                contracts.push(item.as_str());
-            } else if item.starts_with("kernel/bpf/") || item.starts_with("kernel/trace/") {
-                btf_refs.push(item.as_str());
-            } else if item.starts_with("security/") {
-                if item.contains("security/security.c:") {
-                    continue;
-                }
-                if item.contains(".h:") {
-                    contracts.push(item.as_str());
-                } else if lsm_regs.iter().any(|r| r.split('(').nth(1) == item.split('(').nth(1))
-                    || lsm_defs.iter().any(|d| d.split('(').nth(1) == item.split('(').nth(1))
-                {
-                    lsm_defs.push(item.as_str());
-                } else {
-                    lsm_regs.push(item.as_str());
-                }
-            } else {
-                other.push(item.as_str());
-            }
-        }
-        if !contracts.is_empty() || !lsm_regs.is_empty() || !btf_refs.is_empty() {
-            if !contracts.is_empty() {
-                lines.push(format!("Hook contract & BPF macro: {}", contracts.join(", ")));
-            }
-            if !lsm_regs.is_empty() {
-                lines.push(format!(
-                    "LSM hook registrations ({}): {}",
-                    lsm_regs.len(),
-                    lsm_regs.join(", ")
-                ));
-            }
-            if !lsm_defs.is_empty() {
-                lines.push(format!(
-                    "LSM hook implementations ({}): {}",
-                    lsm_defs.len(),
-                    lsm_defs.join(", ")
-                ));
-            }
-            if !btf_refs.is_empty() {
-                lines.push(format!(
-                    "BTF hook references ({}): {}",
-                    btf_refs.len(),
-                    btf_refs.join(", ")
-                ));
-            }
-            if !other.is_empty() {
-                lines.push(format!("Other suffix matches ({}): {}", other.len(), other.join(", ")));
-            }
+        let more = if impact.related_hook_impls_omitted > 0 {
+            format!(
+                " (+{} more omitted; use `grasp grep '_{}'` for all)",
+                impact.related_hook_impls_omitted, impact.symbol
+            )
         } else {
-            let more = if impact.related_hook_impls_omitted > 0 {
-                format!(" (+{} more omitted; use `grasp grep '_{}'` for all)", impact.related_hook_impls_omitted, impact.symbol)
-            } else {
-                String::new()
-            };
-            lines.push(format!(
-                "Related suffix/hook implementations ({} shown{more}): {}",
-                impact.related_hook_impls.len(),
-                impact.related_hook_impls.join(", ")
-            ));
-        }
+            String::new()
+        };
+        lines.push(format!(
+            "Related suffix matches ({} shown{more}): {}",
+            impact.related_hook_impls.len(),
+            impact.related_hook_impls.join(", ")
+        ));
     }
     if !impact.docs_mentions.is_empty() {
         lines.push(format!(
@@ -2649,7 +2269,7 @@ pub fn render_multi_symbol_impact_text(impacts: &[SymbolImpact]) -> String {
     let mut seen_d2: HashSet<(String, String)> = HashSet::new();
     let mut seen_d3: HashSet<(String, String)> = HashSet::new();
     // Pre-register every top-level symbol's depth-2/3 blocks so secondary symbols whose depth-2
-    // hits Symbol 1 (e.g. `TurnstileVerificationResult -> verifyTurnstile`) never reprint Symbol 1's tree!
+    // hits Symbol 1 never reprint Symbol 1's tree!
     for imp in impacts {
         for tr in &imp.transitive_callers {
             let fp = tr.sites.first().map(|s| s.path.clone()).unwrap_or_default();
@@ -3196,7 +2816,7 @@ fn is_code_identifier(tok: &str) -> bool {
     if tok.contains('_') {
         return tok.bytes().any(|b| b.is_ascii_alphabetic());
     }
-    // camelCase or PascalCase with internal uppercase transition (e.g. `verifyTurnstile`, `GateConfig`)
+    // camelCase or PascalCase with internal uppercase transition (e.g. `validateToken`, `CacheConfig`)
     let bytes = tok.as_bytes();
     let has_upper_after_lower = bytes
         .windows(2)
@@ -3453,7 +3073,7 @@ fn extract_if_cond(t: &str) -> Option<&str> {
 }
 
 /// Check if a condition expression looks like a compile-time define (`__FOO__.BAR`),
-/// feature-flag check (`featFlag(...)`, `isEnabled(...)`), `process.env.*`, or metadata/options gate.
+/// feature-flag check (`isFeatureFlag(...)`, `isEnabled(...)`), `process.env.*`, or metadata/options gate.
 fn is_feature_or_build_guard(cond: &str) -> bool {
     let has_compile_define = cond.find("__").is_some_and(|p| {
         let rest = &cond[p + 2..];
@@ -3637,7 +3257,7 @@ fn classify_site_kind(line: &str, sym: &str, path: &str) -> &'static str {
             return "property";
         }
     }
-    // C function definition/declaration pattern: `int receive_fd(...)` or `static int foo(...)`
+    // C function definition/declaration pattern: `int parse_header(...)` or `static int foo(...)`
     if (path.ends_with(".c") || path.ends_with(".h"))
         && let Some(pos) = trimmed.find(&format!("{sym}("))
     {
@@ -3725,12 +3345,12 @@ mod tests {
     #[test]
     fn detects_literal_identifiers_and_refactor_intent() {
         let ids = extract_literal_identifiers(
-            "Find all callers of receive_fd and verifyTurnstile for SECCOMP_IOCTL_NOTIF_ADDFD",
+            "Find all callers of parse_header and validateToken for MAX_RETRY_BUDGET",
         );
-        assert!(ids.contains(&"receive_fd".to_string()));
-        assert!(ids.contains(&"verifyTurnstile".to_string()));
-        assert!(ids.contains(&"SECCOMP_IOCTL_NOTIF_ADDFD".to_string()));
-        assert!(query_asks_exhaustive_callers("Find all callers of receive_fd"));
+        assert!(ids.contains(&"parse_header".to_string()));
+        assert!(ids.contains(&"validateToken".to_string()));
+        assert!(ids.contains(&"MAX_RETRY_BUDGET".to_string()));
+        assert!(query_asks_exhaustive_callers("Find all callers of parse_header"));
         assert!(!query_asks_exhaustive_callers("How does authentication work?"));
     }
 }

@@ -9,7 +9,8 @@ use crate::prompts::{
 use crate::protocol::{estimate_request_tokens, estimate_text_tokens};
 use crate::syntax::{inspect_source, split_text_units, LineIndex, SourceUnit};
 use crate::types::{
-    EvidenceRange, Excerpt, FileEvidence, IssueCount, LineRange, ReadingLead, SourceDecision,
+    EvidenceOrigin, EvidenceRange, Excerpt, FileEvidence, IssueCount, LineRange, ReadingLead,
+    SourceDecision,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -768,8 +769,9 @@ where
     let file = FileEvidence {
         path: snapshot.path.clone(),
         content_hash: snapshot.content_hash.clone(),
-        score: file_score,
+        score: Some(file_score),
         raw_score: None,
+        origin: EvidenceOrigin::Model,
         priority: prev.and_then(|p| p.priority),
         roles: prev.map(|p| p.roles.clone()).unwrap_or_default(),
         selected: chosen.iter().copied().map(range_for_span).collect(),
@@ -953,8 +955,9 @@ where
                     file: FileEvidence {
                         path: snap.path.clone(),
                         content_hash: snap.content_hash.clone(),
-                        score,
+                        score: Some(score),
                         raw_score: None,
+                        origin: EvidenceOrigin::Model,
                         roles: Vec::new(),
                         priority: None,
                         selected: Vec::new(),
@@ -1164,8 +1167,9 @@ where
             file: FileEvidence {
                 path: pf.snapshot.path.clone(),
                 content_hash: pf.snapshot.content_hash.clone(),
-                score: pf.file_score,
+                score: Some(pf.file_score),
                 raw_score: None,
+                origin: EvidenceOrigin::Model,
                 roles: Vec::new(),
                 priority: None,
                 selected: selected_ranges,

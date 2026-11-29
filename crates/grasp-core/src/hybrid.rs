@@ -449,8 +449,7 @@ pub fn build_hybrid_plan(
         || q_low_seeds.contains("workflow")
         || q_low_seeds.contains("publish")
         || q_low_seeds.contains("branch")
-        || q_low_seeds.contains("pipeline")
-        || q_low_seeds.contains("wrangler");
+        || q_low_seeds.contains("pipeline");
     if total_files <= 120 && scored.len() > 8 {
         let best_bm25 = scored[0].0;
         if best_bm25 > 0.0 {
@@ -465,11 +464,7 @@ pub fn build_hybrid_plan(
                     let tail = scored.split_off(keep);
                     for (sc, p) in tail {
                         let pl = p.to_ascii_lowercase();
-                        if sc > 0.0
-                            && (pl.starts_with(".github/workflows/")
-                                || pl.ends_with("/wrangler.jsonc")
-                                || pl.ends_with("/wrangler.toml"))
-                        {
+                        if sc > 0.0 && pl.starts_with(".github/workflows/") {
                             scored.push((sc, p));
                         }
                     }
@@ -481,29 +476,21 @@ pub fn build_hybrid_plan(
     }
 
     // Pass 2 (parallel Tree-sitter symbol bonus on top 120 lexical candidates; re-reads only top 120).
-    // When the query asks about deployment/CI/staging/workflows, also carry up to 12 matching
-    // workflow/wrangler files from beyond index 120 so YAML length never drops CI pipelines.
+    // When the query asks about deployment/CI/staging/workflows, carry up to 12 matching
+    // CI workflow files from beyond index 120 so YAML length never drops CI pipelines.
 
     let rerank_n = scored.len().min(120);
     let mut top_slice: Vec<(f64, String)> = scored.drain(..rerank_n).collect();
     if asks_deploy_ci {
-        // Carry matching `.github/workflows/*` files separately from `wrangler.*` so dozens of
-        // wrangler configs never crowd out the actual CI/deploy workflows past index 120.
         let mut extra_wf = 0usize;
-        let mut extra_wrangler = 0usize;
         for (sc, path) in scored {
-            if sc <= 0.0 || (extra_wf >= 12 && extra_wrangler >= 4) {
+            if sc <= 0.0 || extra_wf >= 12 {
                 break;
             }
             let p_low = path.to_ascii_lowercase();
-            if p_low.starts_with(".github/workflows/") && extra_wf < 12 {
+            if p_low.starts_with(".github/workflows/") {
                 top_slice.push((sc, path));
                 extra_wf += 1;
-            } else if (p_low.ends_with("/wrangler.jsonc") || p_low.ends_with("/wrangler.toml"))
-                && extra_wrangler < 4
-            {
-                top_slice.push((sc, path));
-                extra_wrangler += 1;
             }
         }
     }
@@ -551,17 +538,13 @@ pub fn build_hybrid_plan(
     let max_non_code_seeds = (max_file_seeds / 6).max(3);
 
     if asks_deploy_ci {
-        // Reserve up to 3 `.github/workflows/*` slots + 1 `wrangler.*` slot ranked by distinct
-        // query-term coverage so multi-facet deploy workflows beat single-word repetitions.
+        // Reserve up to 3 `.github/workflows/*` slots ranked by distinct query-term coverage so
+        // multi-facet CI workflows beat single-word repetitions.
         let mut wf_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
-        let mut wrangler_cands: Vec<(usize, f64, HybridSeed)> = Vec::new();
         let mut rest = Vec::with_capacity(reranked.len());
         for seed in reranked {
             let p_low = seed.snapshot.path.to_ascii_lowercase();
-            let is_wf = p_low.starts_with(".github/workflows/");
-            let is_wrangler =
-                p_low.ends_with("/wrangler.jsonc") || p_low.ends_with("/wrangler.toml");
-            if is_wf || is_wrangler {
+            if p_low.starts_with(".github/workflows/") {
                 let body_low = seed.snapshot.source.to_ascii_lowercase();
                 let distinct = terms
                     .iter()
@@ -570,35 +553,18 @@ pub fn build_hybrid_plan(
                             && (p_low.contains(&qt.term) || body_low.contains(&qt.term))
                     })
                     .count();
-                if is_wf {
-                    wf_cands.push((distinct, seed.score, seed));
-                } else {
-                    wrangler_cands.push((distinct, seed.score, seed));
-                }
+                wf_cands.push((distinct, seed.score, seed));
             } else {
                 rest.push(seed);
             }
         }
-        let sort_deploy = |v: &mut Vec<(usize, f64, HybridSeed)>| {
-            v.sort_by(|a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .then_with(|| a.2.snapshot.path.cmp(&b.2.snapshot.path))
-            });
-        };
-        sort_deploy(&mut wf_cands);
-        sort_deploy(&mut wrangler_cands);
+        wf_cands.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.snapshot.path.cmp(&b.2.snapshot.path))
+        });
         for (idx, (_, _, seed)) in wf_cands.into_iter().enumerate() {
             if idx < 3 && file_seeds.len() < max_file_seeds {
-                *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
-                covered_packages.insert(package_prefix(&seed.snapshot.path));
-                file_seeds.push(seed);
-            } else {
-                rest.push(seed);
-            }
-        }
-        for (idx, (_, _, seed)) in wrangler_cands.into_iter().enumerate() {
-            if idx < 1 && file_seeds.len() < max_file_seeds {
                 *per_dir.entry(parent_dir(&seed.snapshot.path)).or_insert(0) += 1;
                 covered_packages.insert(package_prefix(&seed.snapshot.path));
                 file_seeds.push(seed);
@@ -1482,13 +1448,8 @@ fn path_prior_factor(path: &str, query: &str) -> f64 {
         || q_lower.contains("workflow")
         || q_lower.contains("publish")
         || q_lower.contains("branch")
-        || q_lower.contains("pipeline")
-        || q_lower.contains("wrangler");
-    if asks_about_deploy_ci
-        && (lower.starts_with(".github/workflows/")
-            || lower.ends_with("/wrangler.jsonc")
-            || lower.ends_with("/wrangler.toml"))
-    {
+        || q_lower.contains("pipeline");
+    if asks_about_deploy_ci && lower.starts_with(".github/workflows/") {
         factor = factor.max(1.30_f64);
     }
     factor
