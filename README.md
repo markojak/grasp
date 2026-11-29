@@ -1,29 +1,33 @@
 # grasp
 
-<p align="center"><img src="assets/hero.gif" alt="grasp answering &quot;How is the answer cache keyed?&quot; on its own repository: six ranked files, a verbatim excerpt and the request_hash declaration lead" width="100%"></p>
+<p align="center"><img src="assets/hero.gif" alt="grasp showing instant zero-model-call AST impact analysis (grasp impact request_hash --depth 2) and calibrated semantic code retrieval on its own repository: 100% call sites, 95.8% must-find recall, 1.00 MRR, -87% tokens on hard multi-repo audits" width="100%"></p>
 
-Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **semantic code retrieval** powered by any **System 1** or **OpenAI-compatible** decision model.
+Fast, clean-room Rust CLI (`grasp`) and library (`grasp-core`) for **instant AST-enriched symbol impact, caller & regex analysis (0 model calls)** and **calibrated semantic code retrieval** powered by any **System 1** or **OpenAI-compatible** decision model.
 
-`grasp` combines a sub-second local Rust pass (parallel BM25, native Tree-sitter declaration parsing across TypeScript/TSX/JavaScript/Rust/Python/Go/Astro, and bidirectional import expansion) with calibrated decision-model scoring to return ranked relevant files, verbatim source excerpts, and symbol reading leads in a single compact packet for coding agents or developers.
+`grasp` pairs a zero-allocation SIMD local Rust engine (parallel directory walks, ripgrep-style `-g`/`--glob`, native Tree-sitter parsing across TypeScript/TSX/JavaScript/Rust/Python/Go/Astro/C, depth 1–3 call graphs, guard/reachability analysis, and exact barrel/`package.json`/hook linking) with Beta-calibrated decision-model retrieval (`0.958` must-find recall, `1.000` MRR, `0.011` ECE) so coding agents and developers get complete, line-numbered verbatim packets in a single call.
 
 ## How It Works
 
 <p align="center"><img src="assets/how-it-works.gif" alt="Isometric animation: a 6,593-file repository, a local Rust pass that picks candidates, a decision model that scores them, and six ranked files with excerpts handed to the coding agent" width="100%"></p>
 
-1. **Local Rust pass** (under a second, no model calls): walk the repository, drop ignored and secret-bearing files, rank with BM25 and Tree-sitter declarations, and expand along imports.
-2. **A small decision model judges** the candidates in batches, returning calibrated yes/no and rubric probabilities rather than generated prose.
-3. **One packet for your agent:** ranked files, verbatim excerpts and `name@start-end` leads. Your coding agent reasons, edits and tests; `grasp` says when its list is not exhaustive.
+1. **Instant zero-model-call AST pass (`~0.02–1.2 s`, even on the 97,387-file Linux kernel):** `grasp impact`/`def`, `grasp callers`, and `grasp grep` scan code, configs, `.hbs` templates, and docs with zero-allocation thread-local buffers and SIMD prefilters, returning full line-numbered definitions, 100% AST/comment-filtered call sites, depth-2/3 wrappers, enclosing guards, package/barrel exports, tests, and applicable `AGENTS.md` files.
+2. **Calibrated semantic retrieval (when you don't know the symbol names):** a sub-second local BM25 + Tree-sitter + import-graph pass selects candidates, and a small decision model scores them in batches with Beta-calibrated probabilities (`ECE 0.011` all / `0.0297` holdout).
+3. **One compact packet for your agent:** ranked files, verbatim line-numbered excerpts, `name@start-end` leads, and explicit exhaustiveness cues. Your coding agent reasons, edits, and tests instead of burning turns on `rg` + `Read` loops.
 
 ## Results
 
 <table>
 <tr>
-<td><img src="assets/claims/tokens.gif" alt="Same tasks, fewer tokens: Claude Sonnet 5.5 used 25% fewer tokens and GPT-5.6-Sol 18% fewer than with Explore subagents; 9 of 9 tasks passed either way"></td>
-<td><img src="assets/claims/smaller-models.gif" alt="Smaller models do better: Claude Haiku 4.5 went from 4/9 to 5/9 tasks with 32% fewer tokens, GPT-5.6-Luna from 8/9 to 9/9"></td>
+<td><img src="assets/claims/tokens.gif" alt="Same tasks, far fewer tokens: GPT-5.6-Sol used 87% fewer tokens (7.05M to 0.90M, 3.0x faster) on 10 hard multi-repo audits, and 27% (Sonnet 5.5) to 31% (GPT-5.6-Sol) fewer tokens than Explore subagents on 9 multi-file PRs"></td>
+<td><img src="assets/claims/frontier-lift.gif" alt="Frontier models pass more audits: Sonnet 5.5 rose from 6/10 to 10/10 (+40 points, 2.05x faster) and GPT-5.6-Sol from 7/10 to 9/10 (+20 points, 3.0x faster) across 10 multi-repo refactoring and impact audits"></td>
+</tr>
+<tr>
+<td><img src="assets/claims/completeness.gif" alt="100% call sites, calibrated recall: 100% call-site completeness (392/392 sites, 0 false positives), 1.00 MRR (18/18 Rank-1 hits), 95.8% must-find recall (+6.0 points vs v0.1), 0.011 ECE (0.0297 holdout), and 0.89s sweeps on 97,387 Linux kernel files"></td>
+<td><img src="assets/claims/smaller-models.gif" alt="Smaller models do better: Claude Haiku 4.5 went from 4/9 to 5/9 tasks and GPT-5.6-Luna from 8/9 to 9/9 across 9 multi-file PRs with zero timeouts"></td>
 </tr>
 </table>
 
-Measured on one private 6,593-file TypeScript monorepo with a 12B decision model; small task sets, one run per arm. [BENCHMARKS.md](BENCHMARKS.md) has the method, every number and the limitations, including where `grasp` did not help.
+Measured across three codebases (a 6,593-file TypeScript/Astro monorepo, a 17,815-file multi-app monorepo, and a 97,387-file Linux kernel checkout) with verified disk ground truth. [BENCHMARKS.md](BENCHMARKS.md) has the exact setup, every table, and the limitations.
 
 ## Supported Decision Backends
 
@@ -42,7 +46,7 @@ Connect whichever model stack fits your workflow — local, hosted, or self-host
 
 ## Installation
 
-Install from crates.io (once published) or from source (Rust 1.88+ / edition 2024):
+Install from [crates.io](https://crates.io/crates/grasp-cli) or from source (Rust 1.88+ / edition 2024):
 
 ```sh
 cargo install grasp-cli
@@ -89,18 +93,44 @@ grasp doctor
 
 ## Usage
 
-```sh
-# Behavioral semantic search (prints ranked files, verbatim excerpts, symbol leads)
-grasp "How does cache invalidation work when files change on disk?" .
+### Instant Zero-Model-Call Commands (No API Key Required)
 
-# Scope to a subdirectory or file categories
-grasp "Where are webhook signatures verified?" ./packages/api --only code,config
+```sh
+# Full symbol definition + 100% AST-filtered callers + depth 1–3 wrappers + guards + exports + tests + AGENTS.md
+grasp impact request_hash . --depth 2
+grasp impact symA,symB . --depth 3 --grep 'header-name' --docs --comments
+
+# Alias `def` for full untruncated definition + impact packet
+grasp def request_hash . --max-def-lines 0
+
+# Single-pass 100% code definitions, imports, and call sites (+ string bindings & optional --comments)
+grasp callers request_hash,lookup . --comments
+grasp callers request_hash . --format grep
+
+# AST-enriched regex search with enclosing symbols, code/template/string/comment tags, and ripgrep-style -g globs
+grasp grep "Sha256::new" . --code-only -g '*.rs' -g '!*test*'
+grasp grep "request_hash" . --docs
 
 # Preview eligible files & byte counts without making any model calls
 grasp files . --only code,config
+```
 
-# Structured JSON output
+### Behavioral Semantic Search
+
+```sh
+# Ranked files, calibrated probabilities, verbatim line-numbered excerpts, and symbol leads
+grasp "How does cache invalidation work when files change on disk?" .
+
+# Low-latency semantic mode or automatic exhaustive caller attachment
+grasp "Where are webhook signatures verified?" . --fast
+grasp "How does request_hash prevent cache collisions?" . --exhaustive
+
+# Scope to a subdirectory, file categories, or globs
+grasp "Where are webhook signatures verified?" ./packages/api --only code,config -g '!*.test.*'
+
+# Structured JSON or compact grep output
 grasp "How are database migrations loaded?" . --format json
+grasp "Where are retries configured?" . --format grep
 
 # Record a trace (mode 0600; never writes credentials, DOES include verbatim source snippets) and replay deterministically offline
 grasp "Where is rate limiting enforced?" . --trace ./trace-out
@@ -133,7 +163,7 @@ Override per run with `--scoring-mode json` or `--scoring-mode logprobs`. Note: 
 
 ## Library Feature Flags (`grasp-core`)
 
-`grasp-core` enables all built-in Tree-sitter grammars by default (`lang-ts`, `lang-rust`, `lang-python`, `lang-go`, `lang-astro`). Library embedders can disable unused grammars via `default-features = false` and opt into only the languages they need (unsupported files cleanly fall back to line-based splitting).
+`grasp-core` enables all built-in Tree-sitter grammars by default (`lang-ts`, `lang-rust`, `lang-python`, `lang-go`, `lang-astro`, `lang-c`). Library embedders can disable unused grammars via `default-features = false` and opt into only the languages they need (unsupported files cleanly fall back to line-based splitting).
 
 ## Custom Gateways, Credentials & Org Presets
 

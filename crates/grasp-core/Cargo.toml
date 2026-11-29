@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-description = "Core semantic code retrieval library backed by a System 1 or OpenAI-compatible decision model"
+description = "Core AST symbol impact, caller/grep, and calibrated semantic code retrieval library"
 keywords.workspace = true
 categories = ["development-tools", "text-processing"]
 
