@@ -1,0 +1,62 @@
+{
+  "dev": {
+    "scifact/train": {
+      "file": "evals/docs/data/bm25_top100/scifact_train_q60_top100.jsonl",
+      "sha256": "8b404ff95dc6c67cb74230daec0bb44559c57fb0e368a426336940a78cb3acb7",
+      "queries": 60,
+      "bm25_ndcg10": 0.6067,
+      "bm25_recall10": 0.6889,
+      "bm25_mrr10": 0.5952
+    },
+    "fiqa/dev": {
+      "file": "evals/docs/data/bm25_top100/fiqa_dev_q60_top100.jsonl",
+      "sha256": "0606c4adb1e1ab6c935398cad28a6fc5fe40f6b493485a7cd29dec1cda336844",
+      "queries": 60,
+      "bm25_ndcg10": 0.2506,
+      "bm25_recall10": 0.3207,
+      "bm25_mrr10": 0.3052
+    },
+    "nfcorpus/dev": {
+      "file": "evals/docs/data/bm25_top100/nfcorpus_dev_q60_top100.jsonl",
+      "sha256": "b5cbbee95d3c606cb2bf5fc2b98dd12849aa41a329b03a09d0cd96904e7049d5",
+      "queries": 60,
+      "bm25_ndcg10": 0.2556,
+      "bm25_recall10": 0.1167,
+      "bm25_mrr10": 0.4996
+    }
+  },
+  "holdout": {
+    "trec-covid/test": {
+      "file": "evals/docs/data/bm25_top100/trec-covid_test_q50_top100.jsonl",
+      "sha256": "7d91fdda3aee2c3d3d0a2483c72995ef75c90ecad33a1c6967d763b9685e3daf",
+      "queries": 50,
+      "bm25_ndcg10": 0.5768,
+      "bm25_recall10": 0.0153,
+      "bm25_mrr10": 0.7745
+    },
+    "arguana/test": {
+      "file": "evals/docs/data/bm25_top100/arguana_test_q60_top100.jsonl",
+      "sha256": "67dc8de2e8fa8f27ac9ed674242e31f339fa73be576e0752c295e9349ca8dbd1",
+      "queries": 60,
+      "bm25_ndcg10": 0.2745,
+      "bm25_recall10": 0.55,
+      "bm25_mrr10": 0.1834
+    },
+    "scidocs/test": {
+      "file": "evals/docs/data/bm25_top100/scidocs_test_q60_top100.jsonl",
+      "sha256": "22d096eb0b5ca3a755c1b2ef6affe5d036f60726f246c2386e2c5c771c71324a",
+      "queries": 60,
+      "bm25_ndcg10": 0.1691,
+      "bm25_recall10": 0.1708,
+      "bm25_mrr10": 0.2949
+    },
+    "nfcorpus/test": {
+      "file": "evals/docs/data/bm25_top100/nfcorpus_test_q60_top100.jsonl",
+      "sha256": "82802bbf46da0cf9eb6ad42e7c18e0c4a671bc9dc2573abdcedfcf41ad073e44",
+      "queries": 60,
+      "bm25_ndcg10": 0.2475,
+      "bm25_recall10": 0.1079,
+      "bm25_mrr10": 0.4553
+    }
+  }
+}

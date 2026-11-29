@@ -22,3 +22,8 @@ traces/
 
 # Asset sources, renders in progress and real-run traces (published files live in assets/)
 data/
+
+# Autoresearch / Phase 1+ eval environments & datasets
+evals/.venv/
+evals/docs/data/
+evals/code/repos/
