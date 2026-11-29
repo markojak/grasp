@@ -395,6 +395,9 @@ enum Commands {
         /// Decision-model acceptance threshold when judging sites (default 0.50)
         #[arg(long)]
         threshold: Option<f64>,
+        /// Optional specific target definition anchor `path:line` to disambiguate overloaded symbols
+        #[arg(long, value_name = "PATH:LINE")]
+        target: Option<String>,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long)]
@@ -442,6 +445,9 @@ enum Commands {
         /// Decision-model acceptance threshold when judging sites (default 0.50)
         #[arg(long)]
         threshold: Option<f64>,
+        /// Optional specific target definition anchor `path:line` to disambiguate overloaded symbols
+        #[arg(long, value_name = "PATH:LINE")]
+        target: Option<String>,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long)]
@@ -550,6 +556,12 @@ enum CacheAction {
     Stats,
     /// Print the cache directory path
     Path,
+}
+
+fn parse_target_anchor(raw: &str) -> Option<(String, usize)> {
+    let (path, line_s) = raw.rsplit_once(':')?;
+    let line = line_s.trim().parse::<usize>().ok()?;
+    (!path.trim().is_empty() && line > 0).then(|| (path.trim().to_string(), line))
 }
 
 fn build_subcommand_evaluator(
@@ -763,6 +775,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 comments,
                 local_only,
                 threshold,
+                target,
                 profile,
                 env_file,
                 trace,
@@ -770,6 +783,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 format,
                 policy,
             } => {
+                let target_parsed: Option<(String, usize)> = target.as_deref().and_then(parse_target_anchor);
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
                 let fs_policy = policy.into_policy()?;
                 let policy_version = fs_policy.fingerprint();
@@ -805,13 +819,17 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         cancelled.clone(),
                     )?;
                     for sw in &mut sweeps {
-                        let def_prev: String = sw
-                            .definitions
-                            .iter()
-                            .take(2)
-                            .map(|d| format!("{}:{}: {}", d.path, d.line, d.snippet))
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let def_prev: String = if let Some((tp, tl)) = &target_parsed {
+                            sw.definitions.retain(|d| d.path == *tp && d.line == *tl);
+                            grasp_core::judge::read_target_definition_anchor(&repo, tp, *tl)
+                        } else {
+                            sw.definitions
+                                .iter()
+                                .take(2)
+                                .map(|d| format!("{}:{}: {}", d.path, d.line, d.snippet))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
                         let _ = grasp_core::judge::judge_caller_sweep(
                             &repo,
                             sw,
@@ -921,6 +939,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 comments,
                 local_only,
                 threshold,
+                target,
                 profile,
                 env_file,
                 trace,
@@ -928,6 +947,7 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                 format,
                 policy,
             } => {
+                let target_parsed: Option<(String, usize)> = target.as_deref().and_then(parse_target_anchor);
                 let root = root.unwrap_or_else(|| PathBuf::from("."));
                 let fs_policy = policy.into_policy()?;
                 let policy_version = fs_policy.fingerprint();
@@ -956,11 +976,13 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                         cancelled.clone(),
                     )?;
                     for imp in &mut impacts {
+                        let anchor = target_parsed.as_ref().map(|(p, l)| (p.as_str(), *l));
                         let _ = grasp_core::judge::judge_symbol_impact(
                             &repo,
                             imp,
                             evaluator.clone(),
                             threshold,
+                            anchor,
                         )
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
@@ -1092,8 +1114,9 @@ async fn run(cli: Cli, cancelled: Arc<AtomicBool>) -> Result<ExitCode> {
                     max_passage_chars,
                     max_batch_items: batch_items,
                     prompt_style: prompt_style.into(),
-                    local_only,
+                    ..Default::default()
                 };
+                let opts = grasp_core::rerank::RerankOptions { local_only, ..opts };
                 let res =
                     grasp_core::rerank::rerank_passages(&q, &candidates, evaluator, &opts)
                         .await

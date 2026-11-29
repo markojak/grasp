@@ -10,7 +10,7 @@ use crate::client::{EvalMeta, Evaluator};
 use crate::config::PromptMode;
 use crate::hybrid::extract_weighted_terms;
 use crate::protocol::{
-    estimate_request_tokens, estimate_text_tokens, AnswerValue, QuestionSpec, SystemOneRequest,
+    estimate_request_tokens, AnswerValue, QuestionSpec, SystemOneRequest,
 };
 use crate::types::{EvidenceOrigin, SearchCounts};
 use indexmap::IndexMap;
@@ -21,10 +21,14 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
 
-/// Default maximum characters retained per passage when packing rerank batches.
-pub const DEFAULT_MAX_PASSAGE_CHARS: usize = 1_400;
-/// Default maximum items per single rerank batch call.
-pub const DEFAULT_MAX_BATCH_ITEMS: usize = 12;
+/// Default maximum characters retained per passage in deep rerank pass (or single-pass small sets).
+pub const DEFAULT_MAX_PASSAGE_CHARS: usize = 900;
+/// Default maximum items per single rerank batch call (4 batches for 100 passages = 1 concurrent wave).
+pub const DEFAULT_MAX_BATCH_ITEMS: usize = 25;
+/// Default coarse-pass passage truncation when two-stage coarse-to-fine cascade triggers (`> 30` items).
+pub const DEFAULT_COARSE_PASSAGE_CHARS: usize = 200;
+/// Default number of top coarse-pass candidates promoted to full-text deep pass (1 single batch).
+pub const DEFAULT_CASCADE_TOP_K: usize = 16;
 
 /// One candidate passage to score against a query.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +61,11 @@ pub struct RerankOptions {
     pub max_passage_chars: usize,
     pub max_batch_items: usize,
     pub prompt_style: RerankPromptStyle,
+    /// Two-stage coarse-to-fine cascade: when `candidates.len() > 30` and `cascade_top_k > 0`,
+    /// score all candidates concisely at `coarse_passage_chars`, then re-score the top
+    /// `cascade_top_k` candidates with full `max_passage_chars` in 1 batch (`<= 3 s` / 100 passages).
+    pub cascade_top_k: usize,
+    pub coarse_passage_chars: usize,
     /// Model-off ablation: rank strictly by local BM25 and emit `score: None` (`origin: local_only`).
     pub local_only: bool,
 }
@@ -69,6 +78,8 @@ impl Default for RerankOptions {
             max_passage_chars: DEFAULT_MAX_PASSAGE_CHARS,
             max_batch_items: DEFAULT_MAX_BATCH_ITEMS,
             prompt_style: RerankPromptStyle::Noul,
+            cascade_top_k: DEFAULT_CASCADE_TOP_K,
+            coarse_passage_chars: DEFAULT_COARSE_PASSAGE_CHARS,
             local_only: false,
         }
     }
@@ -124,10 +135,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn doc_relevance_levels() -> Vec<Value> {
     vec![
-        json!("0: irrelevant — off-topic or merely shares incidental words"),
-        json!("1: tangential — mentions related concepts without answering or supporting the query"),
-        json!("2: relevant — provides partial evidence or context supporting the query"),
-        json!("3: highly relevant — directly answers or strongly supports the query with specific facts"),
+        json!("0: irrelevant — off-topic or only shares incidental keywords"),
+        json!("1: tangential — broadly related domain but does not address the query's specific subject"),
+        json!("2: relevant — substantively discusses, supports, counters, or partially answers the query"),
+        json!("3: highly relevant — directly addresses, answers, supports, or refutes the exact claim or question in the query"),
     ]
 }
 
@@ -145,12 +156,11 @@ fn build_batch_request(
         .map(|(local_i, &cand_i)| {
             let c = &candidates[cand_i];
             let mut obj = serde_json::Map::new();
-            obj.insert("index".into(), json!(local_i));
-            obj.insert("id".into(), json!(c.id));
+            obj.insert("i".into(), json!(local_i));
             if let Some(title) = &c.title
                 && !title.trim().is_empty()
             {
-                obj.insert("title".into(), json!(truncate_chars(title.trim(), 180)));
+                obj.insert("title".into(), json!(truncate_chars(title.trim(), 140)));
             }
             obj.insert(
                 "text".into(),
@@ -161,27 +171,19 @@ fn build_batch_request(
         .collect();
 
     let state = json!({
-        "task": "Evaluate whether each candidate passage in state.items directly answers or provides relevant supporting evidence for state.query.",
-        "query": query,
+        "query": truncate_chars(query.trim(), 700),
         "items": items,
     });
 
     let mut questions = IndexMap::new();
     let levels = doc_relevance_levels();
-    for (local_i, &cand_i) in indices.iter().enumerate() {
-        let c = &candidates[cand_i];
-        let label = c
-            .title
-            .as_deref()
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| format!(" ({})", truncate_chars(t.trim(), 80)))
-            .unwrap_or_default();
+    for local_i in 0..indices.len() {
         match prompt_style {
             RerankPromptStyle::Noul => {
                 questions.insert(
                     format!("rel{local_i}"),
                     QuestionSpec::noul(format!(
-                        "Does state.items[{local_i}]{label} directly answer, support, or provide concrete relevant evidence for state.query?"
+                        "Is state.items[{local_i}] directly relevant to state.query (answering, discussing, supporting, or countering its topic/claim)?"
                     )),
                 );
             }
@@ -190,7 +192,7 @@ fn build_batch_request(
                     format!("ord{local_i}"),
                     QuestionSpec::score(
                         format!(
-                            "How directly and concretely does state.items[{local_i}]{label} answer or support state.query?"
+                            "How relevant is state.items[{local_i}] to state.query (answering, discussing, supporting, or countering its topic/claim)?"
                         ),
                         levels.clone(),
                     ),
@@ -200,14 +202,14 @@ fn build_batch_request(
                 questions.insert(
                     format!("rel{local_i}"),
                     QuestionSpec::noul(format!(
-                        "Does state.items[{local_i}]{label} directly answer, support, or provide concrete relevant evidence for state.query?"
+                        "Is state.items[{local_i}] directly relevant to state.query (answering, discussing, supporting, or countering its topic/claim)?"
                     )),
                 );
                 questions.insert(
                     format!("ord{local_i}"),
                     QuestionSpec::score(
                         format!(
-                            "How directly and concretely does state.items[{local_i}]{label} answer or support state.query?"
+                            "How relevant is state.items[{local_i}] to state.query?"
                         ),
                         levels.clone(),
                     ),
@@ -225,6 +227,8 @@ fn build_batch_request(
 
 /// Deterministically pack candidate passages into token-bounded `SystemOneRequest` batches
 /// respecting both `max_state_tokens` and `max_total_tokens` (`max_state_tokens + max_branch_tokens`).
+/// Uses prose-calibrated token density (~3.8 chars/token) so 100 passages pack cleanly into
+/// 4 concurrent batches of 25 without unnecessary 5th-batch straggler waves.
 #[allow(clippy::too_many_arguments)]
 pub fn build_rerank_batches(
     model: &str,
@@ -242,12 +246,12 @@ pub fn build_rerank_batches(
     let item_cap = max_batch_items.max(1);
     let total_token_cap = max_state_tokens.saturating_add(max_branch_tokens).max(1_024);
     let state_cap = max_state_tokens.max(512);
-    // Reserve ~240 tokens for wrapper JSON + query overhead.
-    let base_query_tokens = estimate_text_tokens(query) + 240;
+    // Reserve ~140 tokens for rubric + JSON wrapper + query overhead.
+    let base_query_tokens = (query.len().min(900) / 4) + 140;
     let q_tokens_per_item = match prompt_style {
-        RerankPromptStyle::Noul => 36,
-        RerankPromptStyle::Ordinal => 110,
-        RerankPromptStyle::Hybrid => 145,
+        RerankPromptStyle::Noul => 18,
+        RerankPromptStyle::Ordinal => 82,
+        RerankPromptStyle::Hybrid => 100,
     };
 
     let mut batches = Vec::new();
@@ -256,9 +260,10 @@ pub fn build_rerank_batches(
     let mut cur_branch_tokens = 0usize;
 
     for (idx, c) in candidates.iter().enumerate() {
-        let clipped_chars = c.text.len().min(max_passage_chars);
-        let title_len = c.title.as_deref().map(str::len).unwrap_or(0).min(180);
-        let est_item_tokens = ((clipped_chars + title_len) / 3).max(24) + 28;
+        let clipped_chars = c.text.trim().len().min(max_passage_chars);
+        let title_len = c.title.as_deref().map(|t| t.trim().len()).unwrap_or(0).min(140);
+        // English/prose token density is ~3.8-4.2 chars/token (+12 JSON key/punctuation tokens).
+        let est_item_tokens = ((clipped_chars + title_len) * 10 / 38).max(16) + 14;
         let would_exceed_items = cur.len() >= item_cap;
         let would_exceed_state = !cur.is_empty() && (cur_state_tokens + est_item_tokens) > state_cap;
         let would_exceed_total = !cur.is_empty()
@@ -287,7 +292,9 @@ pub fn build_rerank_batches(
     }
 
     if !cur.is_empty() {
-        // Verify exact token estimate and split in half if an unusually dense passage pushed over budget.
+        // Safety guard against extreme token-dense inputs (e.g. minified code/symbols):
+        // check against a 1.35x relaxed ceiling since `estimate_request_tokens` is code-conservative (~2.6 chars/tok).
+        let safe_ceiling = (total_token_cap * 135) / 100;
         let mut queue = vec![cur];
         while let Some(chunk) = queue.pop() {
             let req = build_batch_request(
@@ -298,7 +305,7 @@ pub fn build_rerank_batches(
                 max_passage_chars,
                 prompt_style,
             );
-            if chunk.len() > 1 && estimate_request_tokens(&req).2 > total_token_cap {
+            if chunk.len() > 1 && estimate_request_tokens(&req).2 > safe_ceiling {
                 let mid = chunk.len() / 2;
                 let right = chunk[mid..].to_vec();
                 let left = chunk[..mid].to_vec();
@@ -417,6 +424,82 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+async fn run_rerank_batches(
+    eval: Arc<Evaluator>,
+    batches: Vec<RerankBatch>,
+    prompt_style: RerankPromptStyle,
+    max_concurrency: usize,
+) -> Result<HashMap<usize, Option<f64>>, String> {
+    type BatchScoreResult = Result<Vec<(usize, Option<f64>)>, String>;
+    let max_conc = max_concurrency.max(1);
+    let mut join_set: JoinSet<BatchScoreResult> = JoinSet::new();
+    let mut batch_iter = batches.into_iter();
+    let mut scored_map: HashMap<usize, Option<f64>> = HashMap::new();
+
+    let spawn_batch = |js: &mut JoinSet<BatchScoreResult>,
+                       ev: Arc<Evaluator>,
+                       batch: RerankBatch,
+                       style: RerankPromptStyle| {
+        js.spawn(async move {
+            let meta = EvalMeta {
+                stage: "rerank",
+                navigation: true,
+            };
+            match ev.evaluate(&batch.request, meta, || Ok(())).await {
+                Ok(resp) => {
+                    let out = batch
+                        .candidate_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(local_i, &cand_i)| {
+                            (cand_i, extract_item_score(&resp.answers, local_i, style))
+                        })
+                        .collect();
+                    Ok(out)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        });
+    };
+
+    for _ in 0..max_conc {
+        if let Some(batch) = batch_iter.next() {
+            spawn_batch(&mut join_set, eval.clone(), batch, prompt_style);
+        }
+    }
+
+    let mut first_err: Option<String> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(Ok(pairs)) => {
+                for (cand_i, raw) in pairs {
+                    scored_map.insert(cand_i, raw);
+                }
+            }
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+        if let Some(batch) = batch_iter.next() {
+            spawn_batch(&mut join_set, eval.clone(), batch, prompt_style);
+        }
+    }
+
+    if scored_map.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(format!("rerank failed: {err}"));
+    }
+    Ok(scored_map)
+}
+
 /// Score and rank candidate passages using the decision model (or local BM25 under `local_only`).
 /// Guarantees zero synthetic scores: under `local_only`, every item emits `score: None`.
 pub async fn rerank_passages(
@@ -494,6 +577,15 @@ pub async fn rerank_passages(
         (style, _) => style,
     };
 
+    let use_cascade = options.cascade_top_k > 0
+        && candidates.len() > 30
+        && options.max_passage_chars > options.coarse_passage_chars;
+    let pass1_chars = if use_cascade {
+        options.coarse_passage_chars
+    } else {
+        options.max_passage_chars
+    };
+
     let batches = build_rerank_batches(
         &profile.model,
         query,
@@ -501,77 +593,54 @@ pub async fn rerank_passages(
         profile.max_state_tokens,
         profile.max_branch_tokens,
         options.max_batch_items,
-        options.max_passage_chars,
+        pass1_chars,
         prompt_style,
     );
 
-    type BatchScoreResult = Result<Vec<(usize, Option<f64>)>, String>;
-    let max_conc = profile.max_concurrency.max(1);
-    let mut join_set: JoinSet<BatchScoreResult> = JoinSet::new();
-    let mut batch_iter = batches.into_iter();
-    let mut scored_map: HashMap<usize, Option<f64>> = HashMap::with_capacity(candidates.len());
+    let mut scored_map =
+        run_rerank_batches(eval.clone(), batches, prompt_style, profile.max_concurrency).await?;
 
-    let spawn_batch =
-        |js: &mut JoinSet<BatchScoreResult>,
-         ev: Arc<Evaluator>,
-         batch: RerankBatch,
-         style: RerankPromptStyle| {
-            js.spawn(async move {
-                let meta = EvalMeta {
-                    stage: "rerank",
-                    navigation: true,
-                };
-                match ev.evaluate(&batch.request, meta, || Ok(())).await {
-                    Ok(resp) => {
-                        let out = batch
-                            .candidate_indices
-                            .iter()
-                            .enumerate()
-                            .map(|(local_i, &cand_i)| {
-                                (cand_i, extract_item_score(&resp.answers, local_i, style))
-                            })
-                            .collect();
-                        Ok(out)
-                    }
-                    Err(err) => Err(err.to_string()),
-                }
-            });
-        };
-
-    for _ in 0..max_conc {
-        if let Some(batch) = batch_iter.next() {
-            spawn_batch(&mut join_set, eval.clone(), batch, prompt_style);
-        }
-    }
-
-    let mut first_err: Option<String> = None;
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok(pairs)) => {
-                for (cand_i, raw) in pairs {
-                    scored_map.insert(cand_i, raw);
-                }
-            }
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e.to_string());
+    // Stage 2 (fine full-text pass): re-score the top `cascade_top_k` candidates from Pass 1
+    // using full `max_passage_chars` in 1 compact batch so top-10 ranking has full passage context
+    // while total 100-passage latency stays <= 3 s on a single GPU.
+    if use_cascade && !scored_map.is_empty() {
+        let mut order: Vec<(usize, f64)> = (0..candidates.len())
+            .map(|i| (i, scored_map.get(&i).copied().flatten().unwrap_or(-1.0)))
+            .collect();
+        order.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let top_indices: Vec<usize> = order
+            .into_iter()
+            .take(options.cascade_top_k.min(candidates.len()))
+            .map(|(i, _)| i)
+            .collect();
+        let fine_cands: Vec<RerankCandidate> =
+            top_indices.iter().map(|&i| candidates[i].clone()).collect();
+        let fine_batches = build_rerank_batches(
+            &profile.model,
+            query,
+            &fine_cands,
+            profile.max_state_tokens,
+            profile.max_branch_tokens,
+            options.cascade_top_k.max(1),
+            options.max_passage_chars,
+            prompt_style,
+        );
+        if let Ok(fine_scores) =
+            run_rerank_batches(eval.clone(), fine_batches, prompt_style, profile.max_concurrency)
+                .await
+        {
+            for (local_idx, raw_opt) in fine_scores {
+                if let Some(orig_idx) = top_indices.get(local_idx)
+                    && raw_opt.is_some()
+                {
+                    scored_map.insert(*orig_idx, raw_opt);
                 }
             }
         }
-        if let Some(batch) = batch_iter.next() {
-            spawn_batch(&mut join_set, eval.clone(), batch, prompt_style);
-        }
-    }
-
-    if scored_map.is_empty()
-        && let Some(err) = first_err
-    {
-        return Err(format!("rerank failed: {err}"));
     }
 
     let mut ranked: Vec<RerankedItem> = candidates

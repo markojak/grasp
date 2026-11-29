@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::task::JoinSet;
 
-const CONTEXT_RADIUS_LINES: usize = 7;
-const MAX_JUDGE_BATCH_ITEMS: usize = 8;
+const CONTEXT_BEFORE_LINES: usize = 12;
+const CONTEXT_AFTER_LINES: usize = 4;
+const MAX_JUDGE_BATCH_ITEMS: usize = 10;
 const DEFAULT_RELEVANCE_THRESHOLD: f64 = 0.50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,38 +73,96 @@ struct JudgeItem {
     line: usize,
     site_kind: String,
     enclosing: Option<String>,
+    enclosing_signature: String,
     candidate_guard: Option<String>,
     judge_kind: SiteJudgmentKind,
     imports_header: String,
     context_excerpt: String,
 }
 
-fn read_context_window(repo: &RepoFilesystem, rel: &str, line: usize) -> (String, String) {
+fn read_context_window(repo: &RepoFilesystem, rel: &str, line: usize) -> (String, String, String) {
     let Some(text) = repo.read_scan_text(rel, 512_000) else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     };
     let lines: Vec<&str> = text.split('\n').collect();
     if lines.is_empty() {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     }
     let imports: String = lines
         .iter()
-        .take(40)
+        .take(50)
         .filter(|l| {
             let t = l.trim();
             t.starts_with("import ")
                 || t.starts_with("use ")
                 || t.starts_with("from ")
+                || t.starts_with("package ")
                 || t.starts_with("#include")
                 || t.starts_with("export ")
+                || (t.starts_with('"') && t.ends_with('"') && t.contains('/'))
         })
-        .take(12)
+        .take(14)
         .copied()
         .collect::<Vec<_>>()
         .join("\n");
 
-    let lo = line.saturating_sub(1 + CONTEXT_RADIUS_LINES);
-    let hi = (line + CONTEXT_RADIUS_LINES).min(lines.len());
+    // Scan upward from `line` to recover BOTH the enclosing function signature (which declares
+    // parameter & receiver types like `fn f(c: &Config)` or `func (c *Context) Foo()`) AND any
+    // enclosing `impl`/`trait`/`class`/`struct` block header!
+    let idx = line.saturating_sub(1).min(lines.len().saturating_sub(1));
+    let mut fn_sig: Option<String> = None;
+    let mut owner_sig: Option<String> = None;
+    for back in (0..idx).rev().take(180) {
+        let t = lines[back].trim();
+        if fn_sig.is_none()
+            && (t.starts_with("fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("pub(crate) fn ")
+                || t.starts_with("async fn ")
+                || t.starts_with("pub async fn ")
+                || t.starts_with("func ")
+                || t.starts_with("function ")
+                || t.starts_with("export function ")
+                || t.starts_with("export async function ")
+                || t.starts_with("def ")
+                || t.starts_with("async def "))
+        {
+            let sig_end = (back + 3).min(idx + 1).min(lines.len());
+            let joined = lines[back..sig_end]
+                .iter()
+                .map(|s| s.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let clipped: String = joined.chars().take(220).collect();
+            fn_sig = Some(format!("L{}: {clipped}", back + 1));
+        }
+        if owner_sig.is_none()
+            && (t.starts_with("impl ")
+                || t.starts_with("impl<")
+                || t.starts_with("pub trait ")
+                || t.starts_with("trait ")
+                || t.starts_with("pub struct ")
+                || t.starts_with("struct ")
+                || t.starts_with("export class ")
+                || t.starts_with("class ")
+                || t.starts_with("type "))
+        {
+            let clipped: String = t.chars().take(160).collect();
+            owner_sig = Some(format!("L{}: {clipped}", back + 1));
+        }
+        if fn_sig.is_some() && owner_sig.is_some() {
+            break;
+        }
+    }
+    let enclosing_signature = match (owner_sig, fn_sig) {
+        (Some(o), Some(f)) => format!("{o} :: {f}"),
+        (None, Some(f)) => f,
+        (Some(o), None) => o,
+        (None, None) => String::new(),
+    };
+
+    let lo = line.saturating_sub(1 + CONTEXT_BEFORE_LINES);
+    let hi = (line + CONTEXT_AFTER_LINES).min(lines.len());
     let excerpt = lines[lo..hi]
         .iter()
         .enumerate()
@@ -114,7 +173,7 @@ fn read_context_window(repo: &RepoFilesystem, rel: &str, line: usize) -> (String
         })
         .collect::<Vec<_>>()
         .join("\n");
-    (imports, excerpt)
+    (imports, enclosing_signature, excerpt)
 }
 
 fn build_judge_request(
@@ -127,21 +186,30 @@ fn build_judge_request(
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            json!({
-                "index": i,
-                "path": item.path,
-                "line": item.line,
-                "syntactic_kind": item.site_kind,
-                "enclosing": item.enclosing,
-                "candidate_guard": item.candidate_guard,
-                "imports": item.imports_header,
-                "context": item.context_excerpt,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("i".into(), json!(i));
+            obj.insert("path".into(), json!(item.path));
+            obj.insert("line".into(), json!(item.line));
+            obj.insert("syntactic_kind".into(), json!(item.site_kind));
+            if !item.enclosing_signature.is_empty() {
+                obj.insert("enclosing_signature".into(), json!(item.enclosing_signature));
+            }
+            if let Some(enc) = &item.enclosing {
+                obj.insert("enclosing".into(), json!(enc));
+            }
+            if let Some(g) = &item.candidate_guard {
+                obj.insert("candidate_guard".into(), json!(g));
+            }
+            if !item.imports_header.is_empty() {
+                obj.insert("imports".into(), json!(item.imports_header));
+            }
+            obj.insert("context".into(), json!(item.context_excerpt));
+            Value::Object(obj)
         })
         .collect();
 
     let state = json!({
-        "task": "Judge semantic refactor impact for each candidate site in state.items relative to state.target.",
+        "task": "Determine whether adding a required parameter to the exact function/method defined in state.target would break each candidate site in state.items at the marked line (`>>`). Multiple structs, traits, interfaces, or packages may share the same symbol name: answer YES ONLY when the marked line calls, passes, or implements THIS exact definition (matching its owner/receiver type, package/module, and arity). Answer NO for calls on different receiver types, struct/object fields, local variables, unrelated definitions of the same name, or inert strings.",
         "target": {
             "symbol": symbol,
             "definition": target_def,
@@ -153,11 +221,11 @@ fn build_judge_request(
     for (i, item) in batch.iter().enumerate() {
         let q = match item.judge_kind {
             SiteJudgmentKind::CodeRelevance => format!(
-                "Does state.items[{i}] ({}:{}) genuinely reference, import, call, or depend on the symbol defined in state.target (as opposed to an unrelated same-named symbol, shadow definition, object/config property key, or unrelated mock)?",
+                "Would adding a required parameter to the exact definition in state.target break the marked line (`>>`) in state.items[{i}] ({}:{}) — i.e., does the marked line directly invoke or implement state.target itself (matching its owner/receiver type and module, NOT a different type's method, field access, or unrelated same-named symbol)?",
                 item.path, item.line
             ),
             SiteJudgmentKind::DynamicStringBinding => format!(
-                "Is the string literal at state.items[{i}] ({}:{}) a live runtime contract, hook, event, or dynamic lookup binding for state.target (as opposed to inert log text, error copy, documentation prose, or a test title)?",
+                "Is the string literal at the marked line (`>>`) in state.items[{i}] ({}:{}) an active runtime contract, hook, event, or dynamic lookup binding for state.target (NOT inert log text, error copy, documentation prose, or a test title)?",
                 item.path, item.line
             ),
             SiteJudgmentKind::GuardValidity => format!(
@@ -247,12 +315,14 @@ pub async fn judge_caller_sweep(
         if def_paths.contains(&(s.path.clone(), s.line)) && s.kind == "definition" {
             continue;
         }
-        let (imports_header, context_excerpt) = read_context_window(repo, &s.path, s.line);
+        let (imports_header, enclosing_signature, context_excerpt) =
+            read_context_window(repo, &s.path, s.line);
         judge_items.push(JudgeItem {
             path: s.path.clone(),
             line: s.line,
             site_kind: s.kind.clone(),
             enclosing: s.enclosing.clone(),
+            enclosing_signature: enclosing_signature.clone(),
             candidate_guard: s.guard.clone(),
             judge_kind: SiteJudgmentKind::CodeRelevance,
             imports_header: imports_header.clone(),
@@ -264,6 +334,7 @@ pub async fn judge_caller_sweep(
                 line: s.line,
                 site_kind: s.kind.clone(),
                 enclosing: s.enclosing.clone(),
+                enclosing_signature,
                 candidate_guard: s.guard.clone(),
                 judge_kind: SiteJudgmentKind::GuardValidity,
                 imports_header,
@@ -274,12 +345,14 @@ pub async fn judge_caller_sweep(
 
     // 2. Judge all string-literal candidates (live binding vs inert log/copy/test title).
     for s in &sweep.string_sites {
-        let (imports_header, context_excerpt) = read_context_window(repo, &s.path, s.line);
+        let (imports_header, enclosing_signature, context_excerpt) =
+            read_context_window(repo, &s.path, s.line);
         judge_items.push(JudgeItem {
             path: s.path.clone(),
             line: s.line,
             site_kind: s.kind.clone(),
             enclosing: s.enclosing.clone(),
+            enclosing_signature,
             candidate_guard: None,
             judge_kind: SiteJudgmentKind::DynamicStringBinding,
             imports_header,
@@ -465,21 +538,92 @@ pub async fn judge_caller_sweep(
     })
 }
 
+/// Extract a rich target definition anchor at `target_loc` (`path:line`) including its enclosing
+/// struct/impl/class/module header and up to 24 lines of definition body so the decision model
+/// can disambiguate overloaded/same-named methods (`parse`, `validate`, `send`, etc.).
+pub fn read_target_definition_anchor(
+    repo: &RepoFilesystem,
+    target_path: &str,
+    target_line: usize,
+) -> String {
+    let Some(text) = repo.read_scan_text(target_path, 512_000) else {
+        return format!("// {target_path}:{target_line}");
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.is_empty() {
+        return format!("// {target_path}:{target_line}");
+    }
+    let mut package_hdr: Option<String> = None;
+    for l in lines.iter().take(25) {
+        let t = l.trim();
+        if t.starts_with("package ") || t.starts_with("mod ") {
+            package_hdr = Some(t.to_string());
+            break;
+        }
+    }
+    let idx = target_line.saturating_sub(1).min(lines.len().saturating_sub(1));
+    // Scan up for enclosing impl/trait/class/struct/type header.
+    let mut owner_header: Option<String> = None;
+    for back in (0..idx).rev().take(160) {
+        let t = lines[back].trim();
+        if t.starts_with("impl ")
+            || t.starts_with("impl<")
+            || t.starts_with("pub trait ")
+            || t.starts_with("trait ")
+            || t.starts_with("export class ")
+            || t.starts_with("class ")
+            || t.starts_with("type ")
+        {
+            owner_header = Some(format!("L{}: {t}", back + 1));
+            break;
+        }
+    }
+    let hi = (idx + 20).min(lines.len());
+    let body = lines[idx..hi]
+        .iter()
+        .enumerate()
+        .map(|(off, l)| format!("{:>4} | {l}", idx + off + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut meta_parts = Vec::new();
+    if let Some(pkg) = package_hdr {
+        meta_parts.push(pkg);
+    }
+    if let Some(hdr) = owner_header {
+        meta_parts.push(format!("enclosing: {hdr}"));
+    }
+    if meta_parts.is_empty() {
+        format!("// {target_path}:{target_line}\n{body}")
+    } else {
+        format!("// {target_path}:{target_line} ({})\n{body}", meta_parts.join(" | "))
+    }
+}
+
 /// Apply decision-model semantic judgment to a full `SymbolImpact` packet.
 pub async fn judge_symbol_impact(
     repo: &RepoFilesystem,
     impact: &mut SymbolImpact,
     evaluator: Arc<Evaluator>,
     threshold: Option<f64>,
+    target_anchor: Option<(&str, usize)>,
 ) -> Result<JudgedImpactSummary, String> {
-    let target_def_preview: String = impact
-        .definitions
-        .iter()
-        .take(2)
-        .map(|d| format!("// {}:{}-{}\n{}", d.path, d.start_line, d.end_line, d.source))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let def_clipped: String = target_def_preview.chars().take(1_600).collect();
+    let target_def_preview: String = if let Some((tp, tl)) = target_anchor {
+        // Ensure only the requested target definition is excluded as the canonical anchor.
+        impact
+            .sweep
+            .definitions
+            .retain(|d| d.path == tp && d.line == tl);
+        read_target_definition_anchor(repo, tp, tl)
+    } else {
+        impact
+            .definitions
+            .iter()
+            .take(2)
+            .map(|d| format!("// {}:{}-{}\n{}", d.path, d.start_line, d.end_line, d.source))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let def_clipped: String = target_def_preview.chars().take(1_800).collect();
     let summary = judge_caller_sweep(repo, &mut impact.sweep, &def_clipped, evaluator, threshold).await?;
     impact.judged_by_model = true;
     impact.judgment_summary = Some(summary.clone());

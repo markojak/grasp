@@ -598,8 +598,10 @@ pub async fn retrieve_documents(
         domain: CalibrationDomain::Docs,
         top_k: 0,
         max_passage_chars: 1_800,
-        max_batch_items: 10,
+        max_batch_items: 16,
         prompt_style: RerankPromptStyle::Noul,
+        cascade_top_k: 12,
+        coarse_passage_chars: 280,
         local_only,
     };
 
@@ -837,14 +839,11 @@ Rotate keys every 30 days.
             .respond_with(|req: &wiremock::Request| {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 let mut answers = serde_json::Map::new();
-                if let Some(qs) = body.get("questions").and_then(|v| v.as_object()) {
-                    for (k, v) in qs {
-                        let instr = v
-                            .get("instructions")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("");
-                        let p = if instr.contains("Rate Limits") { 0.94 } else { 0.12 };
-                        answers.insert(k.clone(), json!({ "type": "noul", "noul": p }));
+                if let Some(items) = body["state"]["items"].as_array() {
+                    for (i, item) in items.iter().enumerate() {
+                        let title = item.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                        let p = if title.contains("Rate Limits") { 0.94 } else { 0.12 };
+                        answers.insert(format!("rel{i}"), json!({ "type": "noul", "noul": p }));
                     }
                 }
                 ResponseTemplate::new(200).set_body_json(json!({
