@@ -34,6 +34,16 @@ impl BetaCalibrator {
         }
     }
 
+    /// Named calibration parameters for the System One `12b` model on document retrieval/reranking
+    /// (`Docs` domain), fitted strictly on Dev splits via 5-fold query-grouped CV (`l2 = 0.05`).
+    pub const fn systemone_12b_docs() -> Self {
+        Self {
+            a: 1.0604,
+            b: 0.7571,
+            c: -1.5760,
+        }
+    }
+
     /// Identity mapping (`p -> p`) used for all uncalibrated providers, models, and domains.
     pub const fn identity() -> Self {
         Self {
@@ -65,6 +75,9 @@ impl BetaCalibrator {
         match (protocol, norm_model.as_str(), domain) {
             (ProtocolKind::SystemOne, "12b" | "erica-12b", CalibrationDomain::Code) => {
                 Self::systemone_12b_code()
+            }
+            (ProtocolKind::SystemOne, "12b" | "erica-12b", CalibrationDomain::Docs) => {
+                Self::systemone_12b_docs()
             }
             _ => Self::identity(),
         }
@@ -111,11 +124,16 @@ mod tests {
             BetaCalibrator::for_model(ProtocolKind::SystemOne, "12b", CalibrationDomain::Code, None),
             BetaCalibrator::systemone_12b_code()
         );
-        // Never apply code calibration to docs or site_judge!
+        // Known (SystemOne, 12b, Docs) gets its own separate Dev-fitted Docs parameters (NEVER Code!).
         assert_eq!(
             BetaCalibrator::for_model(ProtocolKind::SystemOne, "12b", CalibrationDomain::Docs, None),
-            BetaCalibrator::identity()
+            BetaCalibrator::systemone_12b_docs()
         );
+        assert_ne!(
+            BetaCalibrator::systemone_12b_docs(),
+            BetaCalibrator::systemone_12b_code()
+        );
+        // Uncalibrated domains and other models always default to identity!
         assert_eq!(
             BetaCalibrator::for_model(
                 ProtocolKind::SystemOne,

@@ -22,13 +22,15 @@ use std::time::Instant;
 use tokio::task::JoinSet;
 
 /// Default maximum characters retained per passage in deep rerank pass (or single-pass small sets).
-pub const DEFAULT_MAX_PASSAGE_CHARS: usize = 900;
+pub const DEFAULT_MAX_PASSAGE_CHARS: usize = 700;
 /// Default maximum items per single rerank batch call (4 batches for 100 passages = 1 concurrent wave).
 pub const DEFAULT_MAX_BATCH_ITEMS: usize = 25;
-/// Default coarse-pass passage truncation when two-stage coarse-to-fine cascade triggers (`> 30` items).
-pub const DEFAULT_COARSE_PASSAGE_CHARS: usize = 200;
+/// Default combined (title + text) character budget in Pass 1 coarse screening.
+/// Keeps titled abstracts compact (`<= 70` title + `~110` text = `180` chars) while giving
+/// title-less passages the full 180-char budget so ALL corpora finish in `<= 2.9 s` p50 wall time.
+pub const DEFAULT_COARSE_PASSAGE_CHARS: usize = 180;
 /// Default number of top coarse-pass candidates promoted to full-text deep pass (1 single batch).
-pub const DEFAULT_CASCADE_TOP_K: usize = 16;
+pub const DEFAULT_CASCADE_TOP_K: usize = 12;
 
 /// One candidate passage to score against a query.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +151,10 @@ fn build_batch_request(
     indices: &[usize],
     max_passage_chars: usize,
     prompt_style: RerankPromptStyle,
+    concise_pass: bool,
 ) -> SystemOneRequest {
+    let title_cap = if concise_pass { 70 } else { 130 };
+    let query_cap = if concise_pass { 320 } else { 640 };
     let items: Vec<Value> = indices
         .iter()
         .enumerate()
@@ -157,21 +162,31 @@ fn build_batch_request(
             let c = &candidates[cand_i];
             let mut obj = serde_json::Map::new();
             obj.insert("i".into(), json!(local_i));
-            if let Some(title) = &c.title
+            let title_used = if let Some(title) = &c.title
                 && !title.trim().is_empty()
             {
-                obj.insert("title".into(), json!(truncate_chars(title.trim(), 140)));
-            }
+                let clipped_t = truncate_chars(title.trim(), title_cap);
+                let len = clipped_t.chars().count();
+                obj.insert("title".into(), json!(clipped_t));
+                len
+            } else {
+                0
+            };
+            let text_budget = if concise_pass {
+                max_passage_chars.saturating_sub(title_used).max(95)
+            } else {
+                max_passage_chars
+            };
             obj.insert(
                 "text".into(),
-                json!(truncate_chars(c.text.trim(), max_passage_chars)),
+                json!(truncate_chars(c.text.trim(), text_budget)),
             );
             Value::Object(obj)
         })
         .collect();
 
     let state = json!({
-        "query": truncate_chars(query.trim(), 700),
+        "query": truncate_chars(query.trim(), query_cap),
         "items": items,
     });
 
@@ -180,12 +195,14 @@ fn build_batch_request(
     for local_i in 0..indices.len() {
         match prompt_style {
             RerankPromptStyle::Noul => {
-                questions.insert(
-                    format!("rel{local_i}"),
-                    QuestionSpec::noul(format!(
+                let q = if concise_pass {
+                    format!("Is state.items[{local_i}] relevant to state.query?")
+                } else {
+                    format!(
                         "Is state.items[{local_i}] directly relevant to state.query (answering, discussing, supporting, or countering its topic/claim)?"
-                    )),
-                );
+                    )
+                };
+                questions.insert(format!("rel{local_i}"), QuestionSpec::noul(q));
             }
             RerankPromptStyle::Ordinal => {
                 questions.insert(
@@ -240,16 +257,41 @@ pub fn build_rerank_batches(
     max_passage_chars: usize,
     prompt_style: RerankPromptStyle,
 ) -> Vec<RerankBatch> {
+    build_rerank_batches_with_mode(
+        model,
+        query,
+        candidates,
+        max_state_tokens,
+        max_branch_tokens,
+        max_batch_items,
+        max_passage_chars,
+        prompt_style,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rerank_batches_with_mode(
+    model: &str,
+    query: &str,
+    candidates: &[RerankCandidate],
+    max_state_tokens: usize,
+    max_branch_tokens: usize,
+    max_batch_items: usize,
+    max_passage_chars: usize,
+    prompt_style: RerankPromptStyle,
+    concise_pass: bool,
+) -> Vec<RerankBatch> {
     if candidates.is_empty() {
         return Vec::new();
     }
     let item_cap = max_batch_items.max(1);
     let total_token_cap = max_state_tokens.saturating_add(max_branch_tokens).max(1_024);
     let state_cap = max_state_tokens.max(512);
-    // Reserve ~140 tokens for rubric + JSON wrapper + query overhead.
-    let base_query_tokens = (query.len().min(900) / 4) + 140;
+    // Reserve ~140 tokens for JSON wrapper + query overhead.
+    let base_query_tokens = (query.len().min(700) / 4) + 140;
     let q_tokens_per_item = match prompt_style {
-        RerankPromptStyle::Noul => 18,
+        RerankPromptStyle::Noul => if concise_pass { 12 } else { 22 },
         RerankPromptStyle::Ordinal => 82,
         RerankPromptStyle::Hybrid => 100,
     };
@@ -278,6 +320,7 @@ pub fn build_rerank_batches(
                 &cur,
                 max_passage_chars,
                 prompt_style,
+                concise_pass,
             );
             batches.push(RerankBatch {
                 candidate_indices: std::mem::take(&mut cur),
@@ -292,8 +335,6 @@ pub fn build_rerank_batches(
     }
 
     if !cur.is_empty() {
-        // Safety guard against extreme token-dense inputs (e.g. minified code/symbols):
-        // check against a 1.35x relaxed ceiling since `estimate_request_tokens` is code-conservative (~2.6 chars/tok).
         let safe_ceiling = (total_token_cap * 135) / 100;
         let mut queue = vec![cur];
         while let Some(chunk) = queue.pop() {
@@ -304,6 +345,7 @@ pub fn build_rerank_batches(
                 &chunk,
                 max_passage_chars,
                 prompt_style,
+                concise_pass,
             );
             if chunk.len() > 1 && estimate_request_tokens(&req).2 > safe_ceiling {
                 let mid = chunk.len() / 2;
@@ -586,7 +628,7 @@ pub async fn rerank_passages(
         options.max_passage_chars
     };
 
-    let batches = build_rerank_batches(
+    let batches = build_rerank_batches_with_mode(
         &profile.model,
         query,
         candidates,
@@ -595,6 +637,7 @@ pub async fn rerank_passages(
         options.max_batch_items,
         pass1_chars,
         prompt_style,
+        use_cascade,
     );
 
     let mut scored_map =
@@ -998,15 +1041,16 @@ mod tests {
         .unwrap();
 
         assert!(!res.local_only);
-        // Docs calibration for `12b` is identity until fitted — NEVER the code calibration!
-        assert!(!res.calibrated);
+        // Docs calibration for `12b` uses its dedicated Dev-fitted Docs calibrator (NEVER Code!).
+        assert!(res.calibrated);
         assert_eq!(res.items[0].id, "high");
         assert_eq!(res.items[0].rank, 1);
-        assert_eq!(res.items[0].score, Some(0.92));
         assert_eq!(res.items[0].raw_score, Some(0.92));
+        let expected_high = BetaCalibrator::systemone_12b_docs().calibrate(0.92);
+        assert!((res.items[0].score.unwrap() - expected_high).abs() < 1e-3);
         assert_eq!(res.items[0].origin, EvidenceOrigin::Model);
         assert_eq!(res.items[1].id, "low");
-        assert_eq!(res.items[1].score, Some(0.14));
+        assert_eq!(res.items[1].raw_score, Some(0.14));
         assert_eq!(res.counts.requests, 1);
     }
 

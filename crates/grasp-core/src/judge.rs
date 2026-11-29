@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 const CONTEXT_BEFORE_LINES: usize = 12;
 const CONTEXT_AFTER_LINES: usize = 4;
 const MAX_JUDGE_BATCH_ITEMS: usize = 10;
-const DEFAULT_RELEVANCE_THRESHOLD: f64 = 0.50;
+const DEFAULT_RELEVANCE_THRESHOLD: f64 = 0.35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

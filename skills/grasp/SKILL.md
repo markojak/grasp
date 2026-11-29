@@ -27,14 +27,21 @@ Unified semantic code retrieval + instant AST-enriched symbol impact, caller, an
    grasp files . --only code,config
    ```
 
-## Behavioral Semantic Search (unknown symbols, architecture, cross-package lifecycles)
+## Behavioral Semantic Search & Document Exploration
 
 ```sh
 grasp "How is authentication checked before a request reaches a handler?" .
-grasp "How does request validation work?" . --exhaustive     # semantic + callers of discovered symbols
-grasp "How does logging propagate request IDs?" . --fast     # low-latency mode
+grasp "How does request validation work?" . --exhaustive       # semantic + callers of discovered symbols
+grasp "What is the backup retention policy?" ./docs --only docs  # heading-chunked doc exploration
 grasp "Where are retries and timeouts handled?" . --format grep
-grasp "Where are sessions refreshed?" . --paths              # ranked file paths only
+grasp "Where are sessions refreshed?" . --paths                # ranked file paths only
+```
+
+## Passage Reranking (`grasp rerank`)
+
+```sh
+grasp rerank --query "How are retries scheduled?" --input candidates.jsonl --format json
+cat candidates.jsonl | grasp rerank --query "How are retries scheduled?" --top-k 10
 ```
 
 ### Workflow tips
