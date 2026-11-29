@@ -24,8 +24,8 @@ Measured on frozen, zero-leakage holdouts with model-on vs model-off ablations a
   - **`1.0000`** Must-Find Recall (`25/25`), **`0.9233`** MRR (`22/25` Rank-1), **`0.0388`** 10-bin ECE (`95% CI [0.0343, 0.0452]` over `1,488` judgments), **`0`** synthetic scores.
 - **Compiler-verified site judgment (`grasp impact` vs `--local-only`, 41 unseen tasks / 1,491 sites across `ripgrep`, `gin`, `chi`):**
   - **`+28.05 pp` precision lift** (`27.70% → 55.75%`, cutting `69.7%` of false positives) at **`99.76%` recall** (`412/413` TP, `F1 = 0.7153` vs `0.4338` local-only).
-- **Fair end-to-end coding-agent eval (10 unseen tasks across `chi`, `gin`, `ripgrep`, identical neutral prompt, `--max-turns 25`, zero coaching):**
-  - Full `grasp` used **`-14.0%` fewer tokens** (`6.48M → 5.57M`) and **`-9.2%` lower total cost** (`$3.83 → ~$3.48` incl. GPU) at `9/10` pass vs `bare` `10/10`.
+- **Fair end-to-end coding-agent eval (15 unseen tasks across `chi`, `gin`, `ripgrep`, identical neutral prompt, `--max-turns 25`, zero coaching):**
+  - Full `grasp` used **`-7.9%` fewer tokens** (`8.97M → 8.26M`), **`-3.3%` lower total cost** (`$5.67 → ~$5.48` incl. GPU), and **`-7.5%` wall time** (`75.5 s → 69.9 s`), and `grasp-local` used **`-15.0%` fewer tokens / `-14.4%` cost** (`$4.85`), both at `14/15` (`93.3%`) pass vs `bare` `15/15` (`100%`).
 - **Known misses / pending items:** Uncoached `--only docs` exploration on a small 40-file Markdown corpus did not reduce tokens (`+17.3%` vs native `rg`/`Read`); clean-context panel averaged `6.88/10` (primarily remote latency & offline sandbox); user-supplied 50+ question private doc set is pending upload.
 
 ## Supported Decision Backends

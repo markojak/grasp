@@ -125,10 +125,10 @@ Identical frozen BM25 top-100 candidate pools evaluated via `ir_measures`:
   - Full `grasp` (model-judged): **`P = 55.75%` (`+28.05 pp`)**, **`R = 99.76%` (`412/413` TP)**, **`F1 = 0.7153` (`+28.15 pp`)**, `ECE = 0.1723` (`95% CI [0.157, 0.187]`). Misses `F1 >= 0.92` on same-package/interface overloads without full inter-procedural type bindings.
 - **Unseen semantic retrieval & calibration (`25` unseen queries across 4 unseen repos):**
   - **`1.0000`** Must-Find Recall (`25/25`), **`0.9233`** MRR, **`0.0388`** 10-bin ECE (`95% CI [0.0343, 0.0452]` over `1,488` judgments), **`0`** synthetic scores.
-- **Fair E2E agent benchmark (`10` unseen compiler-verified tasks, identical neutral prompt, `--max-turns 25`, zero coaching, `claude --model sonnet`):**
-  - `bare`: `10/10` pass, `6.48M` tokens, `$3.83`, `84.9 s` mean wall.
-  - `grasp-local`: `9/10` pass, `5.69M` tokens (`-12.1%`), `$3.43`, `76.3 s` mean wall.
-  - Full `grasp`: `9/10` pass, **`5.57M` tokens (`-14.0%`)**, **`~$3.48` total cost incl. GPU (`-9.2%`)**, `77.7 s` mean wall.
+- **Fair E2E agent benchmark (`15` unseen compiler-verified tasks, identical neutral prompt, `--max-turns 25`, zero coaching, `claude --model sonnet`):**
+  - `bare`: `15/15` (`100%`) pass, `8.97M` tokens, `$5.67`, `75.5 s` mean wall.
+  - `grasp-local`: `14/15` (`93.3%`) pass, **`7.63M` tokens (`-15.0%`)**, **`$4.85` (`-14.4%`)**, `70.9 s` mean wall.
+  - Full `grasp`: `14/15` (`93.3%`) pass, **`8.26M` tokens (`-7.9%`)**, **`~$5.48` total cost incl. GPU (`-3.3%`)**, **`69.9 s` mean wall (`-7.5%`)**.
 - **Document exploration (`9` unseen `nfcorpus/test` Markdown queries, identical neutral prompt, `--max-turns 25`):**
   - `rg + Read`: `77.8%` citation hit, `0.1561` recall, `3.04M` tokens (`$2.05`).
   - `grasp --only docs`: `77.8%` citation hit, `0.1365` recall, `3.57M` tokens (`+17.3%`, `$2.16`) — did not beat native `Grep`/`Read` on a small 40-file corpus without coaching.
