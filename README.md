@@ -92,19 +92,37 @@ grasp doctor
 
 ## Usage
 
-### Instant Zero-Model-Call Commands (No API Key Required)
+### Document Reranking (`grasp rerank`)
 
 ```sh
-# Full symbol definition + 100% AST-filtered callers + depth 1–3 wrappers + guards + exports + tests + AGENTS.md
+# Rerank JSONL candidate passages from stdin or --input (outputs rank, id, calibrated score)
+cat candidates.jsonl | grasp rerank --query "How are HTTP retries scheduled?" --top-k 10
+grasp rerank --query "How are HTTP retries scheduled?" --input candidates.jsonl --format json
+
+# Model-off BM25 ablation (0 model calls; emits score: null)
+grasp rerank --query "How are HTTP retries scheduled?" --input candidates.jsonl --local-only --format json
+```
+
+### Document Exploration (`--only docs`)
+
+```sh
+# Heading-chunked retrieval over md/mdx/rst/txt/adoc/html with document-specific decision prompts
+grasp "What is the backup retention policy?" ./docs --only docs
+grasp "What is the backup retention policy?" ./docs --only docs --format grep
+grasp "What is the backup retention policy?" ./docs --only docs --local-only
+```
+
+### Symbol Impact, Callers & AST-Enriched Regex
+
+```sh
+# Recall + decision-model precision (disambiguates overloads, filters inert strings & invalid guards)
 grasp impact request_hash . --depth 2
-grasp impact symA,symB . --depth 3 --grep 'header-name' --docs --comments
+grasp impact parse . --target crates/grasp-core/src/config.rs:59
 
-# Alias `def` for full untruncated definition + impact packet
-grasp def request_hash . --max-def-lines 0
-
-# Single-pass 100% code definitions, imports, and call sites (+ string bindings & optional --comments)
-grasp callers request_hash,lookup . --comments
-grasp callers request_hash . --format grep
+# Zero-model-call syntactic recall (`--local-only`, sites labeled `judged: false`)
+grasp impact request_hash . --depth 2 --local-only
+grasp def request_hash . --max-def-lines 0 --local-only
+grasp callers request_hash,lookup . --comments --local-only
 
 # AST-enriched regex search with enclosing symbols, code/template/string/comment tags, and ripgrep-style -g globs
 grasp grep "Sha256::new" . --code-only -g '*.rs' -g '!*test*'

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-description = "Fast AST symbol impact, caller/grep analysis, and semantic code retrieval CLI for coding agents and developers"
+description = "Decision-model passage reranker, heading-chunked document retriever, and AST-backed code retrieval/impact CLI"
 keywords.workspace = true
 categories.workspace = true
 
@@ -18,7 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 cliclack.workspace = true
-grasp-core = { version = "0.2.0", path = "../grasp-core" }
+grasp-core = { version = "0.3.0", path = "../grasp-core" }
 indexmap.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
